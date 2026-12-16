@@ -11,6 +11,10 @@ else:
 
 
 class DetectionTests(unittest.TestCase):
+    def test_pi_defaults(self):
+        self.assertEqual(main.DEFAULT_MODEL.name, "yolo26n_ncnn_model")
+        self.assertEqual(main.DEFAULT_SIZE, 416)
+
     def test_custom(self):
         self.assertEqual(main.target_classes({0: "plastic cup"}), [0])
 

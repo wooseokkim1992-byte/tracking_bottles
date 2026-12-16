@@ -15,7 +15,7 @@ source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install --no-cache-dir -r requirements.txt
 python -c 'import torch, torchvision; print(torch.__version__, torchvision.__version__, torch.version.cuda)'
-python -c 'import cv2, ultralytics, yaml; from picamera2 import Picamera2; print(ultralytics.__version__)'
+python -c 'import cv2, ultralytics, yaml, ncnn; from picamera2 import Picamera2; print(ultralytics.__version__)'
 ```
 
 카메라가 목록에 있어야 실시간 입력이 가능하다. 시스템 Python으로 만든 가상환경에서 --system-site-packages 옵션을 써야 apt로 설치한 Picamera2와 libcamera를 읽을 수 있다. 다른 프로젝트의 가상환경은 복사하지 않는다.
@@ -37,21 +37,38 @@ mkdir -p .pip-tmp
 TMPDIR="$PWD/.pip-tmp" python -m pip install --no-cache-dir -r requirements.txt
 ```
 
-## 2. 모델과 클래스
+## 2. YOLO26n 모델 준비
 
-Git에서 제외한 best.pt는 main.py 옆에 별도로 복사한다. data.yaml의 names에 있는 이름과 컵 계열 이름을 모델 클래스 이름과 대조해 일치하는 ID만 검출한다. 학습 데이터의 Windows 경로는 사용하지 않는다.
+기본 모델은 COCO 사전 학습 YOLO26n을 416×416으로 내보낸 NCNN 모델이다. data.yaml의 names와 컵 관련 이름을 모델의 클래스 이름과 대조한다. 현재 기본 모델에서는 cup(41)만 선택된다. 플라스틱 재질을 구분하려면 기존 YOLOv8n 기반 best.pt를 선택한다.
 
-현재 best.pt는 0번 plastic cup 한 종류만 학습했다. 다른 모델을 지정하면 cup, paper cup, coffee mug, tumbler 등도 해당 모델이 지원하는 범위에서 선택된다. COCO 모델의 person, bottle, bowl, wine glass는 기본 설정에서 제외된다.
+모델은 Git에서 제외된다. Mac에서 Pi로 main.py, data.yaml 및 yolo26n_ncnn_model 폴더 전체를 복사한다. 폴더 안에 metadata.yaml, model.ncnn.bin, model.ncnn.param이 있어야 한다. 기존 가상환경에서는 다음 명령으로 런타임만 추가하면 된다.
+
+```bash
+python -m pip install --no-cache-dir ncnn
+```
+
+Git으로 코드만 받았다면 falling 폴더에서 아래 명령으로 모델을 한 번 생성한다. 최초 가중치 다운로드에는 인터넷이 필요하다.
+
+```bash
+python -m pip install --no-cache-dir pnnx==20260526
+python -c 'from ultralytics import YOLO; YOLO("yolo26n.pt").export(format="ncnn", imgsz=416, device="cpu")'
+```
 
 ## 3. 실행
 
 ```bash
 python main.py --show
-python main.py --show --conf 0.25 --imgsz 416
 python main.py --video sample.mp4 --show
 ```
 
-기본 입력 크기는 640, 신뢰도 하한은 0.25이다. 화면에 클래스 이름, 신뢰도, 바운딩 박스, 프레임 번호, 최근 최대 10프레임의 처리 FPS, 현재 검출 개수가 표시된다. SSH에서는 --show를 생략한다. q 또는 Ctrl+C로 종료한다.
+기본 신뢰도 하한은 0.25이며 --conf로 변경한다. 화면에 클래스, 신뢰도, 검출 상자, 프레임 번호, 최근 최대 10프레임의 처리 FPS와 검출 개수가 표시된다. SSH에서는 --show를 생략한다. q 또는 Ctrl+C로 종료한다.
+
+로컬에 가중치 파일이 있으면 같은 입력 크기로 PyTorch 실행 결과도 비교할 수 있다.
+
+```bash
+python main.py --model yolo26n.pt --show
+python main.py --model best.pt --show
+```
 
 ## 4. 테스트
 

@@ -6,8 +6,8 @@ from contextlib import closing
 from pathlib import Path
 
 import yaml
-
-DEFAULT_MODEL = Path(__file__).resolve().with_name("best.pt")
+DEFAULT_MODEL = Path(__file__).resolve().with_name("yolo26n_ncnn_model")
+DEFAULT_SIZE = 416
 DATA = DEFAULT_MODEL.with_name("data.yaml")
 
 
@@ -65,7 +65,7 @@ def run(args):
     from ultralytics import YOLO
 
     if not Path(args.model).exists():
-        raise SystemExit(f"Model missing: {args.model}. Place best.pt next to main.py or set --model.")
+        raise SystemExit(f"Model missing: {args.model}. Copy yolo26n_ncnn_model next to main.py or use --model yolo26n.pt.")
     model = YOLO(args.model, task="detect")
     classes = target_classes(model.names)
     if not classes:
@@ -104,7 +104,7 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default=str(DEFAULT_MODEL))
-    parser.add_argument("--imgsz", type=int, default=640)
+    parser.add_argument("--imgsz", type=int, default=DEFAULT_SIZE)
     parser.add_argument("--video", help="video path instead of Pi camera")
     parser.add_argument("--show", action="store_true", help="preview detections")
     parser.add_argument("--conf", type=float, default=0.25, help="minimum confidence (default 0.25)")
