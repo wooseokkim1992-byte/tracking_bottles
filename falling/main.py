@@ -1,36 +1,45 @@
-"""Run from the project directory with python main.py --show."""
+"""Detect cups in Pi camera frames or a video file."""
 import argparse
-import json
 import time
 from collections import deque
 from contextlib import closing
-from datetime import datetime, timezone
 from pathlib import Path
 
-if __package__:
-    from .falling import FallDetector
-else:
-    from falling import FallDetector
+import yaml
 
-TRACKER = "ultralytics-tracker.yaml"
+DEFAULT_MODEL = Path(__file__).resolve().with_name("best.pt")
+DATA = DEFAULT_MODEL.with_name("data.yaml")
+
+
+def normalize(name):
+    return " ".join(name.casefold().replace("_", " ").replace("-", " ").split())
+
+
+def target_classes(names, data=DATA):
+    config = yaml.safe_load(data.read_text(encoding="utf-8"))
+    labels = config.get("names") if isinstance(config, dict) else None
+    if not isinstance(labels, (dict, list)) or not labels:
+        raise SystemExit(f"Missing or invalid names in {data}")
+    labels = list(labels.values()) if isinstance(labels, dict) else labels
+    if not all(isinstance(label, str) and label.strip() for label in labels):
+        raise SystemExit(f"Invalid class label in {data}")
+    allowed = {normalize(label) for label in labels}
+    # Match by name because IDs differ between the custom and COCO models.
+    cup_terms = {"cup", "cups", "mug", "mugs", "teacup", "teacups", "tumbler", "tumblers", "컵", "머그컵", "텀블러"}
+    return [idx for idx, label in names.items()
+            if normalize(label) in allowed or normalize(label).split()[-1] in cup_terms]
 
 
 def frames(video, cv2):
     if video:
         cap = cv2.VideoCapture(video)
         try:
-            fps = cap.get(cv2.CAP_PROP_FPS)
-            if not cap.isOpened() or not fps > 0:
-                raise SystemExit(f"Cannot read video or frame rate: {video}")
-            i = 0
-            while True:
+            ok, frame = cap.read()
+            if not ok:
+                raise SystemExit(f"Cannot read video: {video}")
+            while ok:
+                yield frame
                 ok, frame = cap.read()
-                if not ok:
-                    if not i:
-                        raise SystemExit("No decodable frames")
-                    break
-                yield i / fps, frame
-                i += 1
         finally:
             cap.release()
         return
@@ -46,13 +55,7 @@ def frames(video, cv2):
         camera.configure(config)
         camera.start()
         while True:
-            request = camera.capture_request()
-            try:
-                frame = request.make_array("main").copy()
-                ts = request.get_metadata()["SensorTimestamp"] / 1e9
-            finally:
-                request.release()
-            yield ts, frame
+            yield camera.capture_array("main")
     finally:
         camera.close()
 
@@ -62,78 +65,52 @@ def run(args):
     from ultralytics import YOLO
 
     if not Path(args.model).exists():
-        raise SystemExit("Model missing. Follow the export step in README.md.")
+        raise SystemExit(f"Model missing: {args.model}. Place best.pt next to main.py or set --model.")
     model = YOLO(args.model, task="detect")
-    detector = FallDetector(args.shelf, args.drop, args.speed)
-    count = 0
-    start = time.monotonic()
-    samples = deque([start], maxlen=11)
-    origin = None
+    classes = target_classes(model.names)
+    if not classes:
+        raise SystemExit(f"No matching classes in {model.names}")
+    print(f"Model: {args.model} | Targets: {[(i, model.names[i]) for i in classes]}")
+    last_report = time.monotonic()
+    samples = deque([last_report], maxlen=11)
     with closing(frames(args.video, cv2)) as stream:
-        for frame_no, (now, frame) in enumerate(stream, start=1):
-            if origin is None:
-                origin = now
-            h, w = frame.shape[:2]
-            result = model.track(frame, tracker=TRACKER, persist=True, classes=[39, 41],
-                                 conf=0.1, imgsz=args.imgsz, device="cpu", verbose=False)[0]
-            detector.expire(now)
-            if args.show:
-                line = round(h * args.shelf)
-                cv2.line(frame, (0, line), (w - 1, line), (255, 255, 0), 2)
+        for frame_no, frame in enumerate(stream, start=1):
+            result = model.predict(frame, classes=classes, conf=args.conf, imgsz=args.imgsz,
+                                   device="cpu", verbose=False)[0]
             boxes = result.boxes
-            if boxes is not None and boxes.id is not None:
-                for box, idx, cls in zip(boxes.xyxy.tolist(), boxes.id.tolist(), boxes.cls.tolist()):
-                    x1, y1, x2, y2 = box
-                    key = int(idx)
-                    name = result.names[int(cls)]
-                    state, vy, event = detector.update(key, now, (y1 + y2) / (2 * h), y2 / h)
-                    if event and int(cls) == 39:
-                        record = dict(event="bottle_fall", id=key, elapsed_s=round(now-origin, 3),
-                                      processed_utc=datetime.now(timezone.utc).isoformat(),
-                                      source=args.video or "camera", vy_px_s=round(vy*h))
-                        message = json.dumps(record, ensure_ascii=False)
-                        print(message, flush=True)
-                        with open("events.jsonl", "a", encoding="utf-8") as log:
-                            log.write(message + "\n")
-                    if args.show:
-                        color = (0, 0, 255) if event else (0, 255, 0)
-                        cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), color, 2)
-                        label = f"{name} #{key} {state} {vy*h:.0f}px/s"
-                        cv2.putText(frame, label, (int(x1), max(18, int(y1)-5)),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
+            objects = len(boxes) if boxes is not None else 0
+            now = time.monotonic()
+            samples.append(now)
+            fps = (len(samples) - 1) / max(now - samples[0], 1e-9)
+            if frame_no == 1 or now - last_report >= 2:
+                labels = [f"{result.names[int(c)]} {score:.2f}"
+                          for c, score in zip(boxes.cls.tolist(), boxes.conf.tolist())] if objects else []
+                print(f"Frame: {frame_no} FPS: {fps:.1f} Objects: {objects}", ", ".join(labels), flush=True)
+                last_report = now
             if args.show:
-                samples.append(time.monotonic())
-                fps = (len(samples) - 1) / max(samples[-1] - samples[0], 1e-9)
-                objects = len(boxes) if boxes is not None else 0
+                frame = result.plot(line_width=2, conf=True)
+                w = frame.shape[1]
                 stats = f"Frame: {frame_no}   FPS: {fps:.1f}   Objects: {objects}"
                 font = cv2.FONT_HERSHEY_SIMPLEX
                 width = cv2.getTextSize(stats, font, 1, 1)[0][0]
                 scale = min(0.6, max(0.1, (w - 20) / width))
                 cv2.rectangle(frame, (0, 0), (int(width * scale) + 18, 32), (25, 25, 25), -1)
                 cv2.putText(frame, stats, (9, 22), font, scale, (255, 255, 255), 1, cv2.LINE_AA)
-                cv2.imshow("Shelf", frame)
+                cv2.imshow("Cup detection", frame)
                 if cv2.waitKey(1) & 255 == ord("q"):
                     break
-            count += 1
-            elapsed = time.monotonic() - start
-            if elapsed >= 2:
-                print(f"{count/elapsed:.1f} FPS | {len(detector.tracks)} recent tracks", flush=True)
-                count, start = 0, time.monotonic()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", default="yolo26n_ncnn_model")
-    parser.add_argument("--imgsz", type=int, default=416)
-    parser.add_argument("--video", help="constant frame rate video instead of Pi camera")
-    parser.add_argument("--show", action="store_true", help="preview with shelf line")
-    parser.add_argument("--shelf", type=float, default=0.5, help="shelf Y / frame height")
-    parser.add_argument("--drop", type=float, default=0.12, help="minimum drop / frame height")
-    parser.add_argument("--speed", type=float, default=0.5, help="minimum frame heights per second")
+    parser.add_argument("--model", default=str(DEFAULT_MODEL))
+    parser.add_argument("--imgsz", type=int, default=640)
+    parser.add_argument("--video", help="video path instead of Pi camera")
+    parser.add_argument("--show", action="store_true", help="preview detections")
+    parser.add_argument("--conf", type=float, default=0.25, help="minimum confidence (default 0.25)")
     args = parser.parse_args()
-    if not (0 < args.shelf < 1 and 0 < args.drop < 1 and 0 < args.speed < float("inf")
-            and args.imgsz > 0 and args.imgsz % 32 == 0):
-        parser.error("Use shelf and drop in (0,1), positive speed and imgsz divisible by 32")
+    if not 0 < args.conf <= 1 or args.imgsz <= 0 or args.imgsz % 32:
+        parser.error("Use confidence in (0, 1] and a positive image size divisible by 32")
     try:
         run(args)
     except KeyboardInterrupt:

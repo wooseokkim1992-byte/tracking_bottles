@@ -1,83 +1,51 @@
-import json
 import unittest
+from tempfile import TemporaryDirectory
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch, mock_open
+from unittest.mock import MagicMock, patch
 
 if __package__:
-    from .falling import FallDetector
     from . import main
 else:
-    from falling import FallDetector
     import main
 
 
 class DetectionTests(unittest.TestCase):
-    def setUp(self):
-        self.d = FallDetector()
-        for i in range(7):
-            self.d.update(1, i/10, 0.4, 0.5)
+    def test_custom(self):
+        self.assertEqual(main.target_classes({0: "plastic cup"}), [0])
 
-    def observe(self, ys, key=1, start=7):
-        return [self.d.update(key, i/10, y, y+0.1)[2] for i, y in enumerate(ys, start)]
+    def test_coco(self):
+        names = {0: "person", 39: "bottle", 40: "wine glass", 41: "cup", 45: "bowl"}
+        self.assertEqual(main.target_classes(names), [41])
 
-    def test_fall_once(self):
-        self.assertEqual(self.observe([.46, .55, .66, .78]), [False, True, False, False])
+    def test_aliases(self):
+        names = {1: "coffee_mug", 2: "CUP", 3: "paper-cup", 4: "cupboard", 5: "cup cake"}
+        self.assertEqual(main.target_classes(names), [1, 2, 3])
 
-    def test_lift(self):
-        self.assertFalse(any(self.observe([.33, .25, .4, .65])))
+    def test_yaml_names_by_label(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "data.yaml"
+            for names in ("[custom_label]", "{0: custom_label}"):
+                path.write_text(f"names: {names}")
+                self.assertEqual(main.target_classes({0: "person", 8: "Custom Label"}, path), [8])
 
-    def test_slow(self):
-        self.assertFalse(any(self.observe([.43, .46, .49, .52, .55])))
-
-    def test_new_id(self):
-        self.assertFalse(any(self.observe([.46, .55, .66], key=2)))
-
-    def test_gap(self):
-        self.assertFalse(any(self.observe([.46, .55, .66], start=12)))
-        self.d.expire(2)
-        self.assertFalse(self.d.tracks)
-
-    def test_single_jump(self):
-        self.assertFalse(any(self.observe([.6, .6, .6])))
-
-    def test_app(self):
-        model = MagicMock()
-        def result(y):
-            boxes = MagicMock()
-            boxes.xyxy.tolist.return_value = [[0, y-10, 20, y+10], [30, y-10, 50, y+10]]
-            boxes.id.tolist.return_value = [1, 2]
-            boxes.cls.tolist.return_value = [39, 41]
-            return [SimpleNamespace(boxes=boxes, names={39: 'bottle', 41: 'cup'})]
-        model.track.side_effect = [result(y) for y in [40]*7 + [46, 55, 66]]
-        stream = ((i/10, SimpleNamespace(shape=(100, 100, 3))) for i in range(10))
-        args = SimpleNamespace(model=".", video=None, shelf=.5, drop=.12, speed=.5,
-                               show=False, imgsz=416)
-        log = mock_open()
-        with patch.dict("sys.modules", {"ultralytics": SimpleNamespace(YOLO=lambda *a, **k: model),
-                                        "cv2": MagicMock()}), patch.object(main, "frames", return_value=stream), \
-                patch("builtins.open", log), patch("builtins.print"):
-            main.run(args)
-        log().write.assert_called_once()
-        record = json.loads(log().write.call_args.args[0])
-        self.assertEqual((record["id"], record["elapsed_s"]), (1, .8))
-        self.assertEqual(model.track.call_args.kwargs["tracker"], "ultralytics-tracker.yaml")
-        self.assertTrue(model.track.call_args.kwargs["persist"])
+    def test_no_match(self):
+        self.assertEqual(main.target_classes({0: "person", 1: "bottle"}), [])
 
     def test_preview(self):
-        cv = MagicMock()
+        cv, model, result = MagicMock(), MagicMock(), MagicMock()
+        model.names = result.names = {0: "person", 5: "cup"}
+        result.boxes.__len__.return_value = 1
+        result.boxes.cls.tolist.return_value = [5]
+        result.boxes.conf.tolist.return_value = [.84]
+        result.plot.return_value.shape = (480, 640, 3)
+        model.predict.return_value = [result]
         cv.getTextSize.return_value = ((500, 20), 0)
-        cv.waitKey.return_value = -1
-        model = MagicMock()
-        boxes = MagicMock()
-        boxes.id = None
-        boxes.__len__.return_value = 2
-        model.track.side_effect = [[SimpleNamespace(boxes=b)] for b in (boxes, None)]
-        stream = ((i/10, SimpleNamespace(shape=(480, 640, 3))) for i in range(2))
-        args = SimpleNamespace(model=".", video=None, shelf=.5, drop=.12, speed=.5,
-                               show=True, imgsz=416)
-        with patch.dict("sys.modules", {"ultralytics": SimpleNamespace(YOLO=lambda *a, **k: model),
-                                        "cv2": cv}), patch.object(main, "frames", return_value=stream), \
-                patch.object(main.time, "monotonic", side_effect=[0, .1, .1, .2, .2]):
+        cv.waitKey.return_value = ord("q")
+        args = SimpleNamespace(model=".", video=None, show=True, imgsz=640, conf=.2)
+        with patch.dict("sys.modules", {"cv2": cv, "ultralytics": SimpleNamespace(YOLO=MagicMock(return_value=model))}), \
+                patch.object(main, "frames", return_value=(i for i in [1])), patch("builtins.print"):
             main.run(args)
-        self.assertEqual([call.args[1] for call in cv.putText.call_args_list],
-                         ["Frame: 1   FPS: 10.0   Objects: 2", "Frame: 2   FPS: 10.0   Objects: 0"])
+        model.predict.assert_called_once_with(1, classes=[5], conf=.2, imgsz=640, device="cpu", verbose=False)
+        result.plot.assert_called_once_with(line_width=2, conf=True)
+        self.assertIn("Objects: 1", cv.putText.call_args.args[1])
