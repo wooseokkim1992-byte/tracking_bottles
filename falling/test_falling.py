@@ -3,8 +3,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch, mock_open
 
-from falling import FallDetector
-import main
+from falling.falling import FallDetector
+import falling.main as main
 
 
 class DetectionTests(unittest.TestCase):
