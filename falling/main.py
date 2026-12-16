@@ -6,8 +6,8 @@ from contextlib import closing
 from pathlib import Path
 
 import yaml
-DEFAULT_MODEL = Path(__file__).resolve().with_name("yolo26n_ncnn_model")
-DEFAULT_SIZE = 416
+DEFAULT_MODEL = Path(__file__).resolve().with_name("best.onnx")
+DEFAULT_SIZE = 320
 DATA = DEFAULT_MODEL.with_name("data.yaml")
 
 
@@ -65,7 +65,7 @@ def run(args):
     from ultralytics import YOLO
 
     if not Path(args.model).exists():
-        raise SystemExit(f"Model missing: {args.model}. Copy yolo26n_ncnn_model next to main.py or use --model yolo26n.pt.")
+        raise SystemExit(f"Model missing: {args.model}. Copy best.onnx next to main.py or use --model best_ncnn_model.")
     model = YOLO(args.model, task="detect")
     classes = target_classes(model.names)
     if not classes:
