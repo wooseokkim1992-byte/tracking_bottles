@@ -7,7 +7,10 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from falling.falling import FallDetector
+if __package__:
+    from .falling import FallDetector
+else:
+    from falling import FallDetector
 
 TRACKER = "ultralytics-tracker.yaml"
 
