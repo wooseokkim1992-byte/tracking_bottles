@@ -1,123 +1,171 @@
-# Jetson Nano에서 YOLOv8n으로 플라스틱 컵 검출하기
+# Jetson Nano · YOLOv8n 플라스틱 컵 검출
 
-대상은 **Jetson Nano 2GB/4GB, JetPack 4.6.1~4.6.6, TensorRT 8.2**다. 시스템 Python 3.6과 PyCUDA로 TensorRT 엔진을 실행한다. Jetson Orin Nano의 TensorRT 10 이상에서는 이 코드의 바인딩 API를 사용할 수 없다.
+## Python으로 실행하기
 
-기존 `best.pt`는 단일 클래스 `plastic cup`(0)을 학습한 YOLOv8n이다. 이 프로그램은 검출만 수행한다. 화면에서 프레임 번호, 처리 FPS, 현재 컵 개수, 위치와 신뢰도를 확인할 수 있다.
+기본 실행 파일은 `main.py`다. Jetson Nano의 Ubuntu 20.04, Python 3.8.10, TensorRT 8.0.1.6, CUDA 10.2 환경을 기준으로 한다. TensorRT 바인딩은 기존 사용자의 `~/.local/lib/python3.8/site-packages`에 설치되어 있으므로 해당 계정으로 실행한다. CUDA Runtime의 메모리 할당과 복사는 Python 표준 라이브러리 ctypes를 통해 호출한다. PyCUDA, PyTorch, C++ 빌드는 필요 없다.
 
-## 1. Jetson에서 환경 확인
+### 1. 설치 확인
 
-아래 명령은 `main.py`가 있는 폴더에서 실행한다. 기존 Raspberry Pi용 `requirements.txt`와 가상환경은 사용하지 않는다. JetPack에 포함된 CUDA, TensorRT 및 OpenCV를 우선 사용한다.
+기존 TensorRT import가 성공한 터미널에서 아래 명령을 실행한다. 모델이나 카메라 없이 GPU 메모리 왕복 복사를 검사한다.
 
 ```bash
-cat /proc/device-tree/model; echo
-head -1 /etc/nv_tegra_release
-dpkg -l | grep -E 'nvinfer|nvonnxparser'
-ls /usr/src/tensorrt/bin/trtexec
-/usr/bin/python3 - <<'PY'
-import cv2, numpy, tensorrt as trt
-import pycuda.driver as cuda
-cuda.init()
-print("GPU", cuda.Device(0).name())
-print("TensorRT", trt.__version__, "OpenCV", cv2.__version__, "NumPy", numpy.__version__)
-print("NMS", hasattr(cv2.dnn, "NMSBoxes"))
-PY
+cd ~/topst_project/tracking_bottles/falling
+python3 main.py --check
 ```
 
-누락된 패키지만 설치하고 위 명령을 다시 실행한다.
+마지막 줄이 `CUDA device 0 memory round-trip OK`이면 엔진 생성으로 넘어간다. 이 검사는 엔진 빌드나 실제 추론까지 검증하지 않는다. 현재 확인된 NumPy 1.18.5와 OpenCV 4.8.0을 그대로 쓴다.
+
+- TensorRT import가 실패하면 가상환경을 종료하고 `/usr/bin/python3 -c "import tensorrt; print(tensorrt.__file__)"`로 확인한다. sudo로 Python을 실행하지 않는다. 현재 보드의 Python 3.8은 NVIDIA 저장소의 Python 3.6용 python3-libnvinfer 패키지와 맞지 않는다.
+- CUDA 런타임이 로드되지 않으면 `ldconfig -p | grep libcudart`와 `ls /usr/local/cuda/lib64/libcudart.so*`를 확인한다. 해당 경로에 파일이 있으면 `export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"` 후 재시도한다.
+- 가상환경은 선택 사항이다. `python3 -m venv --system-site-packages .venv-jetson`으로 만들고 활성화 후 `python main.py --check`를 다시 실행한다. requirements.txt는 NumPy만 지정하며 TensorRT와 OpenCV는 보드의 설치본을 사용한다.
+
+### 2. FP16 엔진 생성
+
+main.py 옆에 `build_engine.sh`와 `cup_v8n_320.onnx`를 둔다. ONNX는 Git에서 제외되므로 배포 ZIP에서 복사한다. 기존에 같은 Jetson에서 동일 모델로 만든 엔진이 있으면 재사용할 수 있다.
+
+```bash
+bash build_engine.sh 320
+ls -lh cup_v8n_320_fp16.engine
+```
+
+### 3. 검출 시작
+
+```bash
+# 기본 USB 카메라
+python3 main.py --source 0 --show
+
+# 녹화 영상으로 시험
+python3 main.py --video sample.mp4 --show
+
+# 640 입력 모델 비교
+bash build_engine.sh 640
+python3 main.py --engine cup_v8n_640_fp16.engine --source 0 --show
+
+# 로컬 모의 테스트
+python3 -m unittest -v test_falling
+```
+
+그래픽 화면이 없는 SSH 환경에서는 --show를 생략한다. `--conf 0.25`, `--iou 0.45`, `--roi 80 60 480 360`을 지원한다. CSI는 Argus 및 GStreamer 지원이 필요하며 아래 예시에서 실행 파일만 `python3 main.py`로 바꾼다. 종료는 q 또는 Ctrl+C다.
+
+---
+
+# 선택 사항 · C++ 실행
+
+`cup_detection`은 C++14, TensorRT 8.0.1, CUDA 10.2, OpenCV 4를 사용한다. 대상 보드는 Jetson Nano Developer Kit(L4T R32.6.1, aarch64)다. 현재 보드의 Ubuntu 20.04와 Python 3.8을 그대로 유지한다. 이 빌드에는 Python, PyCUDA, `python3-libnvinfer` 또는 가상환경이 필요 없다.
+
+사용자의 `best.pt`에서 내보낸 단일 클래스 `plastic cup` 모델을 사용한다. 기본 입력은 320×320이다. 추적이나 낙하 판정 없이 프레임별 컵 위치, 신뢰도, 개수와 처리 FPS를 표시한다.
+
+## 1. Jetson에서 개발 도구 확인
+
+명령은 저장소의 `falling/` 또는 배포 ZIP을 푼 폴더에서 실행한다. Git에서 받은 프로젝트라면 다음 경로를 사용한다.
+
+```bash
+cd ~/topst_project/tracking_bottles/falling
+head -1 /etc/nv_tegra_release
+dpkg -l | grep -E 'nvinfer|nvonnxparser'
+ls /usr/include/aarch64-linux-gnu/NvInferRuntime.h /usr/local/cuda/include/cuda_runtime_api.h
+ls /usr/src/tensorrt/bin/trtexec
+g++ --version
+cmake --version
+pkg-config --modversion opencv4
+```
+
+JetPack의 TensorRT 런타임과 개발 파일, ONNX 파서, trtexec 및 CUDA 개발 파일을 사용한다. 이미 설치된 구성은 유지한다. OpenCV가 pkg-config에서 보이지 않아도 CMake가 OpenCVConfig.cmake를 찾으면 된다. 컴파일러, CMake, OpenCV 헤더가 없다면 아래에서 필요한 항목만 설치한다.
 
 ```bash
 sudo apt update
-sudo apt install python3-numpy python3-opencv python3-libnvinfer python3-pycuda
+sudo apt install build-essential cmake pkg-config libopencv-dev
 ```
 
-저장소에서 패키지를 찾지 못하면 `apt-cache policy python3-pycuda python3-libnvinfer`로 확인한다. JetPack 이미지에 맞는 NVIDIA 저장소와 Ubuntu 저장소 구성이 필요하다. `trtexec`가 없으면 같은 JetPack의 TensorRT 개발 도구를 설치한다. OpenCV는 `cv2.dnn.NMSBoxes`를 제공해야 한다. 가상환경이 필요하면 `/usr/bin/python3 -m venv --system-site-packages .venv`로 생성한다.
+현재 OS는 JetPack 4.6 기본 이미지와 구성이 다르다. apt가 CUDA, TensorRT 또는 NVIDIA 드라이버를 제거하거나 교체하겠다고 표시하면 중단하고 패키지 출처를 확인한다. Python 버전을 바꾸거나 Pi용 패키지를 설치할 필요가 없다.
 
-## 2. Jetson에서 FP16 엔진 만들기
-
-배포 ZIP에 있는 `cup_v8n_320.onnx`와 `cup_v8n_640.onnx`를 main.py 옆에 둔다. Git으로 코드만 받은 경우 아래 5절에서 모델을 준비한다. 320 모델로 시작하려면 첫 번째 명령만 실행한다.
+## 2. C++ 빌드와 테스트
 
 ```bash
-/usr/src/tensorrt/bin/trtexec --onnx=cup_v8n_320.onnx --saveEngine=cup_v8n_320_fp16.engine --workspace=512 --fp16
-/usr/src/tensorrt/bin/trtexec --onnx=cup_v8n_640.onnx --saveEngine=cup_v8n_640_fp16.engine --workspace=512 --fp16
+mkdir -p build
+cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release -DENABLE_TENSORRT=ON
+cmake --build . -- -j2
+ctest --output-on-failure
+cd ..
+./build/cup_detection --help
 ```
 
-`--fp16`은 지원되는 레이어에서 FP16 연산을 허용한다. 엔진은 실제 추론할 보드에서 빌드하고 JetPack이나 TensorRT 버전이 바뀌면 다시 만든다. 신뢰하는 출처의 모델과 엔진만 사용한다. 성능을 비교하려면 같은 ONNX에서 `--fp16`을 빼고 다른 이름으로 FP32 엔진을 생성한다.
+CMake가 TensorRT 경로를 찾지 못하는 경우 `dpkg -L libnvinfer-dev`로 확인한 경로를 `-DTRT_INCLUDE_DIR=...` 및 `-DTRT_LIBRARY=.../libnvinfer.so`로 지정한다. CUDA 경로는 `-DCUDA_ROOT=/usr/local/cuda-10.2`처럼 지정할 수 있다. 메모리가 부족하면 -j1로 빌드한다.
 
-| 모델 | 입력 NCHW | 출력 | 용도 |
-|---|---|---|---|
-| cup_v8n_320_fp16.engine | 1×3×320×320 | 1×5×2100 | 기본 실행 |
-| cup_v8n_640_fp16.engine | 1×3×640×640 | 1×5×8400 | 작은 컵과 경계선 검출 비교 |
+## 3. TensorRT 엔진 만들기
 
-`main.py`는 trtexec가 만든 정적 엔진에서 크기와 자료형을 읽는다. `--imgsz` 대신 `--engine`으로 해상도를 선택한다. 출력 5채널은 중심 x, 중심 y, 너비, 높이, 컵 점수다. 별도 objectness를 곱하지 않는다. COCO용 84채널, NMS가 내장된 출력, 동적 입력, Ultralytics 메타데이터가 붙은 엔진은 이 실행기의 대상이 아니다.
-
-## 3. 실행
-
-먼저 직접 촬영한 영상 파일로 검증한다. `sample.mp4`는 실제 경로로 바꾼다.
+배포 ZIP의 `cup_v8n_320.onnx`와 `cup_v8n_640.onnx`를 CMakeLists.txt 옆에 둔다. Git은 모델을 포함하지 않는다. Git으로 코드만 받은 경우 기존 Mac 프로젝트의 falling 폴더에서 다음 명령으로 모델을 보낼 수 있다. JETSON_IP를 실제 주소로 바꾼다.
 
 ```bash
-/usr/bin/python3 main.py --video sample.mp4 --show
-/usr/bin/python3 main.py --engine cup_v8n_640_fp16.engine --video sample.mp4 --show
+scp cup_v8n_320.onnx cup_v8n_640.onnx jetson@JETSON_IP:~/topst_project/tracking_bottles/falling/
 ```
 
-USB 웹캠은 기본 장치 0을 사용한다. 화면이 없는 SSH 세션에서는 `--show`를 생략한다.
+Jetson에서 우선 320 엔진을 만든다. trtexec가 엔진을 생성하고 벤치마크까지 성공하면 결과를 아래 이름으로 저장한다.
 
 ```bash
-/usr/bin/python3 main.py --source 0 --show
-/usr/bin/python3 main.py --source 0 --conf 0.25 --iou 0.45 --roi 80 60 480 360 --show
+bash build_engine.sh 320
+ls -lh cup_v8n_320_fp16.engine
 ```
 
-- `--roi X Y W H`는 원본 픽셀 기준으로 지정한 영역만 잘라 검출하고 표시한다. 영역 밖의 컵은 감지할 수 없다.
-- `--conf`는 검출 점수 하한, `--iou`는 중복 상자를 제거하는 NMS 기준이다.
-- `--video`는 `--source`의 별칭이고 `--model`은 `--engine`과 같다.
-- q 또는 Ctrl+C로 종료한다. 종료 시 검출 프레임 비율과 검출된 프레임별 최고 점수의 평균이 출력된다. 미검출은 평균에서 빠지고 오검출은 포함된다. 같은 영상의 컵 위치와 비교해 누락과 오검출을 따로 확인한다.
+640으로 비교하려면 `bash build_engine.sh 640`을 추가로 실행한다. 입력은 RGB NCHW, 배치 1, 고정 해상도다. 엔진 내부의 FP16 연산을 허용하며 입출력은 trtexec 기본값인 선형 FP32를 유지한다. 출력은 중심 x, 중심 y, 너비, 높이, 클래스 점수의 5채널이다. COCO 모델이나 NMS 내장 모델은 지원하지 않는다.
+
+| 모델 | 엔진 | 출력 |
+|---|---|---|
+| cup_v8n_320.onnx | cup_v8n_320_fp16.engine | 1×5×2100 |
+| cup_v8n_640.onnx | cup_v8n_640_fp16.engine | 1×5×8400 |
+
+엔진은 사용할 Jetson에서 생성한다. 보드나 TensorRT 버전, 가중치가 바뀌면 다시 빌드한다. 신뢰하는 엔진만 실행한다. ONNX 파서가 실패하면 `cup_v8n_320_build.log`의 첫 오류와 레이어 이름을 확인한다. 모델은 opset 12로 내보냈으며 실제 TensorRT 8.0.1 파서 호환성은 보드에서 확인해야 한다.
+
+## 4. 실행
+
+먼저 직접 촬영한 영상이나 USB 카메라로 확인한다. 아래 명령은 모두 falling 폴더 기준이다. 화면이 없는 SSH 터미널에서는 `--show`를 생략한다.
+
+```bash
+# sample.mp4는 직접 준비한 영상으로 교체
+./build/cup_detection --video sample.mp4 --show
+
+# USB 카메라 0번
+./build/cup_detection --source 0 --show
+
+# 640 엔진으로 같은 영상 비교
+./build/cup_detection --engine cup_v8n_640_fp16.engine --video sample.mp4 --show
+
+# 원본 좌표에서 관심 영역만 잘라 검출 및 표시
+./build/cup_detection --source 0 --roi 80 60 480 360 --conf 0.25 --iou 0.45 --show
+```
+
+- `--source`는 장치 번호, 파일 경로 또는 GStreamer 파이프라인이다. 기본값은 0이며 `--video`도 같은 옵션이다.
+- `--engine` 또는 `--model`에는 trtexec가 만든 엔진 경로를 준다. 기본값은 현재 폴더의 `cup_v8n_320_fp16.engine`이다.
+- `--roi X Y W H`는 원본 픽셀 단위다. 영역 밖은 검출하지 않는다. 기본값은 전체 영상이다.
+- `--conf`는 점수 하한이고 `--iou`는 겹친 상자를 제거할 NMS 기준이다.
+- q, Esc, Ctrl+C로 종료한다. 검출 프레임 수와 검출된 프레임별 최고 점수 평균이 출력된다. 미검출 프레임은 평균에서 제외되고 오검출도 집계되므로 정답률과 다르다.
 
 ### CSI 카메라
 
-기존 IMX708 모듈은 보드와 JetPack에 맞는 드라이버가 필요하다. [RidgeRun의 공개 Nano 패치](https://github.com/RidgeRun/NVIDIA-Jetson-IMX708-RPIV3)는 JetPack 4.6.4용이다. 먼저 카메라가 Argus에서 작동하는지 확인한다. OpenCV 빌드 정보에서 GStreamer가 YES여야 한다.
+IMX708은 현재 L4T에 맞는 센서 드라이버가 필요하다. [RidgeRun의 Jetson Nano 공개 패치](https://github.com/RidgeRun/NVIDIA-Jetson-IMX708-RPIV3)는 JetPack 4.6.4용이다. R32.6.1에서의 호환성은 확인되지 않았다. Argus와 OpenCV GStreamer 지원을 확인한 경우 다음과 같이 실행한다.
 
 ```bash
-/usr/bin/python3 -c 'import cv2; print(cv2.getBuildInformation())' | grep GStreamer
 gst-inspect-1.0 nvarguscamerasrc
-/usr/bin/python3 main.py --show --source 'nvarguscamerasrc sensor-id=0 ! nvvidconv ! video/x-raw,width=640,height=480,format=BGRx ! videoconvert ! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false'
+./build/cup_detection --show --source 'nvarguscamerasrc sensor-id=0 ! nvvidconv ! video/x-raw,width=640,height=480,format=BGRx ! videoconvert ! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false'
 ```
 
-## 4. 오류 확인 및 성능 측정
+## 5. 성능 비교와 개발용 테스트
 
-- 엔진 로딩이 실패하면 모델 경로, TensorRT 버전, 엔진을 만든 보드를 먼저 확인한다. ONNX를 직접 `--engine`에 넘길 수 없다.
-- 빌드 중 메모리가 부족하면 320 모델부터 실행하고 다른 GPU 프로그램을 종료한다. 파서 오류가 나면 `--verbose`를 추가해 첫 실패 레이어를 확인한다.
-- 카메라가 열리지 않으면 `ls /dev/video*`로 장치 번호를 확인하고 먼저 영상 파일로 실행해 카메라 문제와 구분한다.
-- 표시 FPS는 최근 최대 10프레임의 처리 속도다. 엔진만 측정할 때는 아래 명령을 쓰고, 별도 터미널에서 `tegrastats`로 GPU 및 메모리 사용을 확인한다.
+표시 FPS는 최근 최대 10개 프레임 처리 간격 기준이다. 같은 영상과 임계값을 사용해 검출 누락, 오검출과 FPS를 함께 비교한다. 순수 엔진 성능은 아래 명령으로 따로 확인하고 다른 터미널에서 `tegrastats`를 실행한다.
 
 ```bash
 /usr/src/tensorrt/bin/trtexec --loadEngine=cup_v8n_320_fp16.engine --duration=30
 ```
 
-## 5. ONNX가 없는 경우에만 Mac 또는 학습 PC에서 변환
-
-`best.pt`가 있는 폴더에서 기존 학습용 Python 환경으로 실행한다. 변환된 두 ONNX만 Jetson으로 옮긴다. 학습 데이터와 `data.yaml`은 Jetson 추론에 필요하지 않다.
+OpenCV 개발 라이브러리만 있는 PC에서는 다음 명령으로 전처리, 좌표 복원, 신뢰도 필터, NMS를 검증한다. 이 설정은 GPU 실행 파일을 생성하지 않는다.
 
 ```bash
-python -m pip install 'ultralytics==8.4.240' 'onnx>=1.17,<2'
-python - <<'PY'
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from shutil import copy2
-from ultralytics import YOLO
-import onnx
-
-for size in (320, 640):
-    with TemporaryDirectory() as tmp:
-        model = YOLO(copy2('best.pt', tmp))
-        assert model.names == {0: 'plastic cup'}, model.names
-        output = model.export(format='onnx', imgsz=size, batch=1, opset=12,
-                              dynamic=False, simplify=False, device='cpu')
-        onnx.checker.check_model(str(output))
-        copy2(output, Path('cup_v8n_{}.onnx'.format(size)))
-PY
+mkdir -p build-cpu
+cd build-cpu
+cmake .. -DENABLE_TENSORRT=OFF
+cmake --build .
+ctest --output-on-failure
 ```
 
-참고 자료는 [JetPack 4.6.6](https://developer.nvidia.com/jetpack-sdk-466)과 [TensorRT 8.2 trtexec](https://github.com/NVIDIA/TensorRT/tree/release/8.2/samples/trtexec)에서 확인할 수 있다.
-
-## 6. 로컬 테스트
-
-배포 ZIP에 포함된 `test_nano.py`는 OpenCV와 NumPy만으로 실행된다. `python3 -m unittest -v test_nano`로 전처리, 좌표 복원, NMS, ROI, 통계, 모의 TensorRT 실행을 검사한다. 저장소의 기존 `test_falling.py`는 이전 Raspberry Pi용 API를 대상으로 한다. 실제 TensorRT 엔진 빌드와 GPU 추론은 Jetson에서 2~3절로 확인한다.
+기존 Python 코드와 의존성은 별도로 보존한다. 원본 best.pt에서 ONNX를 재생성하려면 [이전 가이드 5절](docs/python-legacy.md#5-onnx가-없는-경우에만-mac-또는-학습-pc에서-변환)을 참고한다. [NVIDIA JetPack 4.6](https://developer.nvidia.com/embedded/jetpack-sdk-46)과 [TensorRT 8.0 trtexec](https://github.com/NVIDIA/TensorRT/tree/release/8.0/samples/trtexec)도 참고할 수 있다.

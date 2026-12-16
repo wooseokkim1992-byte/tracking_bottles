@@ -1,7 +1,4 @@
---extra-index-url https://download.pytorch.org/whl/cpu
-torch==2.14.1+cpu ; sys_platform == "linux" and platform_machine == "aarch64"
-torchvision==0.29.1+cpu ; sys_platform == "linux" and platform_machine == "aarch64"
-ultralytics==8.4.240
-PyYAML>=6.0
-ncnn
-onnxruntime
+# Jetson Nano, Python 3.8. Keep the working TensorRT 8.x, OpenCV and
+# CUDA 10.2 runtime installed on the board. No PyCUDA or PyTorch needed.
+# See README.md for the import and CUDA memory check.
+numpy>=1.18.5,<1.24 ; python_version == "3.8"

@@ -1,14 +1,15 @@
-"""YOLOv8n plastic cup detection on Jetson Nano with TensorRT 8.2."""
+"""YOLOv8n COCO bottle and cup detection on Jetson Nano with TensorRT 8.x and PyCUDA."""
 import argparse
 import time
 from collections import deque
 from contextlib import closing, suppress
 from pathlib import Path
 
-import yaml
-DEFAULT_MODEL = Path(__file__).resolve().with_name("best.onnx")
-DEFAULT_SIZE = 320
-DATA = DEFAULT_MODEL.with_name("data.yaml")
+import cv2
+import numpy as np
+
+DEFAULT_ENGINE = Path(__file__).resolve().with_name("yolov8n_2class_320_fp16.engine")
+LABELS = {0: "bottle", 1: "cup"}
 
 
 def frames(source):
@@ -58,33 +59,41 @@ def preprocess(frame, height, width, dtype):
 
 
 def decode(output, transform, shape, conf, iou):
-    """Single-class YOLOv8 head [1,5,N]. The fifth channel is the class score."""
+    """Decode raw YOLOv8 COCO [1, 6, N] and suppress duplicates per class."""
     sx, sy, dx, dy = transform
     rows, cols = shape[:2]
-    pred = output[0].T
-    candidates = pred[pred[:, 4] > conf].astype(np.float32)
-    boxes, scores = [], []
-    for cx, cy, w, h, score in candidates:
-        if w <= 0 or h <= 0 or not np.isfinite([cx, cy, w, h, score]).all():
-            continue
-        x = int(round((cx - w / 2 - dx) / sx))
-        y = int(round((cy - h / 2 - dy) / sy))
-        boxes.append([x, y, max(1, int(round(w / sx))), max(1, int(round(h / sy)))])
-        scores.append(float(score))
-    if not boxes:
+    pred = output[0]
+    # Preselect columns before computing the winning class across both scores.
+    mask = (pred[4] > conf) | (pred[5] > conf)
+    candidates = pred[:, mask].T.astype(np.float32, copy=False)
+    if not len(candidates):
         return []
-    indices = cv2.dnn.NMSBoxes(boxes, scores, conf, iou)
+    winners = candidates[:, 4:].argmax(axis=1)
     detections = []
-    for idx in np.asarray(indices).reshape(-1):
-        x, y, w, h = boxes[idx]
-        x1, y1 = max(0, x), max(0, y)
-        x2, y2 = min(cols - 1, x + w), min(rows - 1, y + h)
-        if x2 > x1 and y2 > y1:
-            detections.append((x1, y1, x2, y2, scores[idx]))
+    for class_id in LABELS:
+        boxes, scores = [], []
+        for row in candidates[winners == class_id]:
+            cx, cy, w, h = row[:4]
+            score = row[4 + class_id]
+            if not np.isfinite(row).all() or w <= 0 or h <= 0:
+                continue
+            x = int(round((cx - w / 2 - dx) / sx))
+            y = int(round((cy - h / 2 - dy) / sy))
+            boxes.append([x, y, max(1, int(round(w / sx))), max(1, int(round(h / sy)))])
+            scores.append(float(score))
+        if not boxes:
+            continue
+        indices = cv2.dnn.NMSBoxes(boxes, scores, conf, iou)
+        for idx in np.asarray(indices).reshape(-1):
+            x, y, w, h = boxes[idx]
+            x1, y1 = max(0, x), max(0, y)
+            x2, y2 = min(cols - 1, x + w), min(rows - 1, y + h)
+            if x2 > x1 and y2 > y1:
+                detections.append((x1, y1, x2, y2, scores[idx], class_id))
     return detections
 
 
-class CupDetector:
+class YoloDetector:
     """Load a trtexec plan once and reuse its context and device buffers."""
 
     def __init__(self, path):
@@ -109,9 +118,9 @@ class CupDetector:
         shapes = [tuple(engine.get_binding_shape(k)) for k in range(2)]
         inp, out = shapes[self.i], shapes[self.o]
         if (not engine.binding_is_input(self.i) or engine.binding_is_input(self.o)
-                or len(inp) != 4 or inp[:2] != (1, 3) or len(out) != 3 or out[:2] != (1, 5)
+                or len(inp) != 4 or inp[:2] != (1, 3) or len(out) != 3 or out[:2] != (1, 6)
                 or min(inp + out) <= 0):
-            raise RuntimeError("Expected static [1,3,H,W] -> [1,5,N], got {} -> {}".format(inp, out))
+            raise RuntimeError("Expected static [1,3,H,W] -> [1,6,N], got {} -> {}".format(inp, out))
         dtypes = {trt.float32: np.float32, trt.float16: np.float16}
         types = [dtypes.get(engine.get_binding_dtype(k)) for k in range(2)]
         if None in types or any(engine.get_binding_format(k) != trt.TensorFormat.LINEAR for k in range(2)):
@@ -125,7 +134,7 @@ class CupDetector:
         self.buffers = [cuda.mem_alloc(int(np.prod(s)) * np.dtype(t).itemsize)
                         for s, t in zip(shapes, types)]
         self.bindings = [int(buf) for buf in self.buffers]
-        print("TensorRT {} | {} | {} -> {} | plastic cup (0)".format(
+        print("TensorRT {} | {} | {} -> {} | bottle (0), cup (1)".format(
             trt.__version__, path.name, inp, out), flush=True)
 
     def predict(self, frame, conf, iou):
@@ -138,31 +147,25 @@ class CupDetector:
 
 
 def preview(frame, detections, stats):
-    for x1, y1, x2, y2, score in detections:
-        cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
-        cv2.putText(frame, "plastic cup {:.2f}".format(score), (x1, max(18, y1 - 6)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1, cv2.LINE_AA)
+    for x1, y1, x2, y2, score, class_id in detections:
+        color = (0, 220, 255) if class_id == 0 else (80, 230, 80)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+        cv2.putText(frame, f"{LABELS[class_id]} {score:.2f}", (x1, max(18, y1 - 6)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
     # Put statistics outside the image so the HUD never covers a cup.
     view = cv2.copyMakeBorder(frame, 32, 0, 0, 0, cv2.BORDER_CONSTANT, value=(25, 25, 25))
     font = cv2.FONT_HERSHEY_SIMPLEX
     width = cv2.getTextSize(stats, font, 1, 1)[0][0]
     scale = min(0.6, max(0.1, (view.shape[1] - 18) / width))
     cv2.putText(view, stats, (9, 22), font, scale, (255, 255, 255), 1, cv2.LINE_AA)
-    cv2.imshow("Cup detection", view)
+    cv2.imshow("Bottle and cup detection", view)
     return (cv2.waitKey(1) & 255) == ord("q")
 
 
 def run(args):
-    import cv2
-    from ultralytics import YOLO
-
-    if not Path(args.model).exists():
-        raise SystemExit(f"Model missing: {args.model}. Copy best.onnx next to main.py or use --model best_ncnn_model.")
-    model = YOLO(args.model, task="detect")
-    classes = target_classes(model.names)
-    if not classes:
-        raise SystemExit(f"No matching classes in {model.names}")
-    print(f"Model: {args.model} | Targets: {[(i, model.names[i]) for i in classes]}")
+    detector = YoloDetector(args.engine)
+    total = hits = 0
+    score_sum = 0.0
     last_report = time.monotonic()
     samples = deque([last_report], maxlen=11)
     with closing(frames(args.source)) as stream, suppress(KeyboardInterrupt):
@@ -178,7 +181,7 @@ def run(args):
             fps = (len(samples) - 1) / max(now - samples[0], 1e-9)
             stats = "Frame: {}   FPS: {:.1f}   Objects: {}".format(total, fps, len(detections))
             if total == 1 or now - last_report >= 2:
-                print(stats, [round(d[4], 3) for d in detections], flush=True)
+                print(stats, [(LABELS[d[5]], round(d[4], 3)) for d in detections], flush=True)
                 last_report = now
             if args.show and preview(frame, detections, stats):
                 break
