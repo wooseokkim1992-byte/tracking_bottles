@@ -1,0 +1,4 @@
+ultralytics==8.4.240
+lap>=0.5.12
+ncnn
+pnnx==20260526
