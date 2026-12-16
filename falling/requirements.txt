@@ -4,3 +4,4 @@ torchvision==0.29.1+cpu ; sys_platform == "linux" and platform_machine == "aarch
 ultralytics==8.4.240
 PyYAML>=6.0
 ncnn
+onnxruntime

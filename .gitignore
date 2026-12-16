@@ -1,3 +1,7 @@
 /falling/best.pt
 /falling/yolo26n.pt
 /falling/yolo26n_ncnn_model/
+/falling/yolo26n.onnx
+/falling/best.onnx
+/falling/best_ncnn_model/
+/falling/yolo26n_480x640.onnx
