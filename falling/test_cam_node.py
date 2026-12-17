@@ -115,30 +115,110 @@ class CameraTests(unittest.TestCase):
             node.on_message("", b'{"model":"cup_v1.engine"}')
             node.apply_commands()
             self.assertEqual(node.state["watch"], ["plastic cup"])
+            # Only the MQTT consumer may change event counters. Old results may still be queued.
+            self.assertIn("bottle", node.since)
+            node.client = mqtt.connect.return_value
+            node.publish_prediction(cam.Prediction(node.state, (), None, 5, 10, 5, 1))
             self.assertFalse(node.since)
             node.on_message("", b'{"model":"yolo_test.engine","set":{"watch":["cup"]}}')
             node.apply_commands()
             self.assertEqual(node.state["watch"], ["cup"])
 
-    def test_fixed_slots_do_not_overwrite_reader(self):
+    def test_fixed_slots_only_write_nothing_and_keep_ready(self):
         buf = cam.FrameBuffer()
+        state = cam.BufferState
         image = np.zeros((8, 10, 3), np.uint8)
-        buf.put(1, .1, image)
+        real_copy = np.copyto
+
+        def observe(dst, src):
+            self.assertEqual(buf.states, [state.WRITING, state.NOTHING])
+            real_copy(dst, src)
+
+        with patch.object(np, "copyto", observe):
+            self.assertTrue(buf.put(1, .1, image))
         slots = buf.slots
-        first = buf.take()[2]
-        for number in range(2, 30):
+        self.assertEqual(buf.states, [state.READY, state.NOTHING])
+        index, number, _, first = buf.take()
+        self.assertEqual((index, number), (0, 1))
+        image.fill(2)
+        self.assertTrue(buf.put(2, .2, image))
+        self.assertEqual(buf.states, [state.INFERRING, state.READY])
+        for number in range(3, 30):
             image.fill(number)
-            buf.put(number, number / 10, image)
+            self.assertFalse(buf.put(number, number / 10, image))
+        self.assertEqual(buf.dropped, 27)
         self.assertIs(buf.slots, slots)
         self.assertFalse(first.any())
-        number, _, second = buf.take()
-        self.assertEqual(number, 29)
-        self.assertTrue(np.all(second == 29))
+        buf.release(index, 1)
+        self.assertTrue(buf.put(30, 3, image))
+        index, number, _, second = buf.take()
+        self.assertEqual(number, 2)
+        self.assertTrue(np.all(second == 2))
         self.assertFalse(np.shares_memory(first, second))
-        buf.put(30, 3, image)
-        self.assertTrue(np.shares_memory(first, buf.take()[2]))
+        buf.release(index, number)
+        index, number, _, third = buf.take()
+        self.assertTrue(np.shares_memory(first, third))
+        buf.release(index, number)
+        self.assertEqual(buf.states, [state.NOTHING] * 2)
         with self.assertRaisesRegex(RuntimeError, "format changed"):
             buf.put(31, 3.1, image[:2])
+
+    def test_write_error_and_abort_release_slots(self):
+        buf = cam.FrameBuffer()
+        image = np.zeros((8, 10, 3), np.uint8)
+        with patch.object(np, "copyto", side_effect=ValueError("copy")):
+            with self.assertRaises(ValueError):
+                buf.put(1, .1, image)
+        self.assertEqual(buf.states, [cam.BufferState.NOTHING] * 2)
+        buf.put(2, .2, image)
+        index = buf.take()[0]
+        buf.put(3, .3, image)
+        buf.close()
+        self.assertEqual(buf.states[index], cam.BufferState.INFERRING)
+        buf.release(index)
+        self.assertIsNone(buf.take())
+        self.assertEqual(buf.states, [cam.BufferState.NOTHING] * 2)
+
+    def test_mqtt_outbox_latest_preview_ordered_results_and_drain(self):
+        out = cam.MqttOutbox()
+        frame = np.zeros((3, 3, 3), np.uint8)
+        for i in range(3):
+            frame.fill(i)
+            out.offer(frame, str(i), False)
+            out.submit(i)
+        frame.fill(8)
+        out.close()
+        result, (snapshot, stats) = out.take()
+        self.assertEqual((result, stats), (0, "2"))
+        self.assertTrue(np.all(snapshot == 2))
+        self.assertEqual(out.take(), (1, None))
+        self.assertEqual(out.take(), (2, None))
+        self.assertIsNone(out.take())
+
+    def test_mqtt_connection_failure_skips_camera(self):
+        node = self.mqtt_node([])
+        node.mqtt.connect.side_effect = SystemExit("broker unavailable")
+        with self.assertRaisesRegex(RuntimeError, "MQTT failed.*broker unavailable"):
+            node.serve()
+        self.cuda.assert_not_called()
+
+    def test_publisher_failure_wakes_producers(self):
+        node = self.mqtt_node(["--video", __file__])
+        client = node.mqtt.connect.return_value
+
+        def fail(topic, payload, **kwargs):
+            if topic.endswith("/frame"):
+                raise RuntimeError("publish error")
+
+        client.publish.side_effect = fail
+        with patch.object(cam.vision, "YoloDetector") as model, \
+                patch.object(cam.vision, "frames", return_value=iter_frames(12)):
+            model.return_value.predict.return_value = []
+            with self.assertRaisesRegex(RuntimeError, "MQTT failed.*publish error"):
+                node.serve()
+        client.disconnect.assert_called_once()
+        client.loop_stop.assert_called_once()
+        self.assertEqual(node.frames.states, [cam.BufferState.NOTHING] * 2)
 
     def test_try_lock_local_copy_expiry_and_empty_result(self):
         node = cam.CameraNode(cam.parse_args([]), MagicMock())
@@ -161,6 +241,15 @@ class CameraTests(unittest.TestCase):
         node = self.mqtt_node(["--source", "0", "--need", "1", "--miss", "1"])
         started, resume = threading.Event(), threading.Event()
         seen = []
+        published = threading.Event()
+        publishers = set()
+
+        def on_publish(topic, payload, **kwargs):
+            publishers.add(threading.current_thread().name)
+            if topic == "cam1/frame":
+                published.set()
+
+        node.mqtt.connect.return_value.publish.side_effect = on_publish
         engine = MagicMock()
         engine.labels = cam.vision.LABELS
 
@@ -181,7 +270,8 @@ class CameraTests(unittest.TestCase):
                 for value in range(1, 5):
                     image.fill(value)
                     yield image
-                self.assertEqual(node.client.publish.call_count, 5)
+                self.assertTrue(published.wait(2))
+                self.assertEqual(node.frames.dropped, 3)
             finally:
                 resume.set()
 
@@ -189,7 +279,9 @@ class CameraTests(unittest.TestCase):
         with patch.object(cam.vision, "YoloDetector", return_value=engine), \
                 patch.object(cam.vision, "frames", return_value=stream()):
             node.serve()
-        self.assertEqual(seen, [0, 4])
+        self.assertEqual(seen, [0, 1])
+        self.assertEqual(publishers, {"MQTT"})
+        self.assertEqual(node.frames.states, [cam.BufferState.NOTHING] * 2)
         messages = node.client.publish.call_args_list
         self.assertTrue(all(c[1]["qos"] == 0 for c in messages if c[0][0] == "cam1/frame"))
         events = [json.loads(c[0][1]) for c in messages if c[0][0] == "cam1/event"]
@@ -234,6 +326,51 @@ class CameraTests(unittest.TestCase):
         self.assertFalse(json.loads(node.client.publish.call_args[0][1])["online"])
         node.client.loop_stop.assert_called_once()
         self.cuda.return_value.detach.assert_called_once()
+
+    def test_slow_mqtt_does_not_block_live_display_or_corrupt_snapshot(self):
+        node = self.mqtt_node(["--source", "0", "--need", "1"])
+        blocked, unblock = threading.Event(), threading.Event()
+        progress = threading.Condition()
+        seen = []
+
+        def slow_preview(*args):
+            blocked.set()
+            if not unblock.wait(4):
+                raise RuntimeError("camera stalled behind MQTT")
+
+        def predict(frame, *_):
+            with progress:
+                seen.append(int(frame[0, 0, 0]))
+                progress.notify_all()
+            return [(2, 2, 10, 10, .91, 1)]
+
+        def stream():
+            try:
+                yield np.zeros((30, 40, 3), np.uint8)
+                self.assertTrue(blocked.wait(2))
+                for i in range(1, 4):
+                    with progress:
+                        self.assertTrue(progress.wait_for(lambda: len(seen) >= i, 2))
+                    yield np.full((30, 40, 3), i * 50, np.uint8)
+                with progress:
+                    self.assertTrue(progress.wait_for(lambda: len(seen) == 4, 2))
+            finally:
+                unblock.set()
+
+        with patch.object(cam.vision, "YoloDetector") as model, \
+                patch.object(cam.vision, "frames", return_value=stream()), \
+                patch.object(node, "publish_frame", side_effect=slow_preview):
+            model.return_value.labels = cam.vision.LABELS
+            model.return_value.predict.side_effect = predict
+            node.serve()
+        self.assertEqual(seen, [0, 50, 100, 150])
+        self.assertEqual(node.seen["cup"], 4)
+        events = [json.loads(c[0][1]) for c in node.client.publish.call_args_list
+                  if c[0][0] == "cam1/event"]
+        self.assertEqual(len(events), 1)
+        snap = cv2.imdecode(np.frombuffer(base64.b64decode(events[0]["image"]), np.uint8), 1)
+        self.assertFalse(snap.any())
+        self.assertEqual(node.frames.dropped, 0)
 
     def test_error_sends_offline(self):
         mqtt = MagicMock()
