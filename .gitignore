@@ -9,3 +9,4 @@
 /**/*.json
 /**/*.DS_Store
 /edge-system/
+/**/*/__pycache__
