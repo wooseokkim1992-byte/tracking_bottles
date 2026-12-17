@@ -194,7 +194,7 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", "--model", type=Path, default=DEFAULT_ENGINE, help="raw trtexec .engine")
-    parser.add_argument("--source", "--video", default="0", help="USB index, file or GStreamer pipeline")
+    parser.add_argument("--source", "--video", default="nvarguscamerasrc sensor-id=0 ! nvvidconv ! video/x-raw,width=640,height=480,format=BGRx ! videoconvert ! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false'", help="USB index, file or GStreamer pipeline")
     parser.add_argument("--roi", nargs=4, type=int, metavar=("X", "Y", "W", "H"))
     parser.add_argument("--conf", type=float, default=0.25)
     parser.add_argument("--iou", type=float, default=0.45, help="NMS IoU threshold")
