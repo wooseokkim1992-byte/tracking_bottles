@@ -1,4 +1,4 @@
-"""YOLOv8n COCO bottle and cup detection on Jetson Nano with TensorRT 8.x and PyCUDA."""
+"""YOLO bottle and cup detection on Jetson Nano with TensorRT 8.x and PyCUDA."""
 import argparse
 import time
 from collections import deque
@@ -10,6 +10,16 @@ import numpy as np
 
 DEFAULT_ENGINE = Path(__file__).resolve().with_name("yolov8n_2class_320_fp16.engine")
 LABELS = {0: "bottle", 1: "cup"}
+CUP_LABELS = {0: "plastic cup"}
+
+
+def labels_for_engine(path):
+    name = Path(path).name.lower()
+    if name.startswith("yolo"):
+        return LABELS
+    if name.startswith("cup"):
+        return CUP_LABELS
+    raise RuntimeError(f"Unknown engine {path}: use a yolo or cup filename prefix")
 
 
 def frames(source):
@@ -59,18 +69,17 @@ def preprocess(frame, height, width, dtype):
 
 
 def decode(output, transform, shape, conf, iou):
-    """Decode raw YOLOv8 COCO [1, 6, N] and suppress duplicates per class."""
+    """Decode raw YOLO [1, 4 + classes, N] and suppress duplicates per class."""
     sx, sy, dx, dy = transform
     rows, cols = shape[:2]
     pred = output[0]
-    # Preselect columns before computing the winning class across both scores.
-    mask = (pred[4] > conf) | (pred[5] > conf)
+    mask = (pred[4:] > conf).any(axis=0)
     candidates = pred[:, mask].T.astype(np.float32, copy=False)
     if not len(candidates):
         return []
     winners = candidates[:, 4:].argmax(axis=1)
     detections = []
-    for class_id in LABELS:
+    for class_id in range(pred.shape[0] - 4):
         boxes, scores = [], []
         for row in candidates[winners == class_id]:
             cx, cy, w, h = row[:4]
@@ -99,6 +108,7 @@ class YoloDetector:
     def __init__(self, path):
         if not path.is_file():
             raise RuntimeError("Missing engine: {}. Build it on the Jetson with trtexec (README.md).".format(path))
+        self.labels = labels_for_engine(path)
         import tensorrt as trt
         if trt.__version__.split(".")[0] != "8":
             raise RuntimeError("Expected TensorRT 8.x, found " + trt.__version__)
@@ -117,10 +127,14 @@ class YoloDetector:
         self.o = 1 - self.i
         shapes = [tuple(engine.get_binding_shape(k)) for k in range(2)]
         inp, out = shapes[self.i], shapes[self.o]
+        channels = 4 + len(self.labels)
         if (not engine.binding_is_input(self.i) or engine.binding_is_input(self.o)
-                or len(inp) != 4 or inp[:2] != (1, 3) or len(out) != 3 or out[:2] != (1, 6)
+                or len(inp) != 4 or inp[:2] != (1, 3) or len(out) != 3 or out[:2] != (1, channels)
                 or min(inp + out) <= 0):
-            raise RuntimeError("Expected static [1,3,H,W] -> [1,6,N], got {} -> {}".format(inp, out))
+            raise RuntimeError(
+                f"{path.name} selects {self.labels}: expected static [1,3,H,W] -> "
+                f"[1,{channels},N], got {inp} -> {out}. Check engine prefix and class count."
+            )
         dtypes = {trt.float32: np.float32, trt.float16: np.float16}
         types = [dtypes.get(engine.get_binding_dtype(k)) for k in range(2)]
         if None in types or any(engine.get_binding_format(k) != trt.TensorFormat.LINEAR for k in range(2)):
@@ -134,8 +148,8 @@ class YoloDetector:
         self.buffers = [cuda.mem_alloc(int(np.prod(s)) * np.dtype(t).itemsize)
                         for s, t in zip(shapes, types)]
         self.bindings = [int(buf) for buf in self.buffers]
-        print("TensorRT {} | {} | {} -> {} | bottle (0), cup (1)".format(
-            trt.__version__, path.name, inp, out), flush=True)
+        names = ", ".join(f"{name} ({i})" for i, name in self.labels.items())
+        print(f"TensorRT {trt.__version__} | {path.name} | {inp} -> {out} | {names}", flush=True)
 
     def predict(self, frame, conf, iou):
         blob, transform = preprocess(frame, self.height, self.width, self.dtype)
@@ -146,11 +160,11 @@ class YoloDetector:
         return decode(self.output, transform, frame.shape, conf, iou)
 
 
-def preview(frame, detections, stats):
+def preview(frame, detections, stats, labels):
     for x1, y1, x2, y2, score, class_id in detections:
-        color = (0, 220, 255) if class_id == 0 else (80, 230, 80)
+        color = (0, 220, 255) if labels[class_id] == "bottle" else (80, 230, 80)
         cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-        cv2.putText(frame, f"{LABELS[class_id]} {score:.2f}", (x1, max(18, y1 - 6)),
+        cv2.putText(frame, f"{labels[class_id]} {score:.2f}", (x1, max(18, y1 - 6)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
     # Put statistics outside the image so the HUD never covers a cup.
     view = cv2.copyMakeBorder(frame, 32, 0, 0, 0, cv2.BORDER_CONSTANT, value=(25, 25, 25))
@@ -181,9 +195,9 @@ def run(args):
             fps = (len(samples) - 1) / max(now - samples[0], 1e-9)
             stats = "Frame: {}   FPS: {:.1f}   Objects: {}".format(total, fps, len(detections))
             if total == 1 or now - last_report >= 2:
-                print(stats, [(LABELS[d[5]], round(d[4], 3)) for d in detections], flush=True)
+                print(stats, [(detector.labels[d[5]], round(d[4], 3)) for d in detections], flush=True)
                 last_report = now
-            if args.show and preview(frame, detections, stats):
+            if args.show and preview(frame, detections, stats, detector.labels):
                 break
     if total:
         mean = "{:.3f}".format(score_sum / hits) if hits else "N/A"
@@ -193,8 +207,8 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--engine", "--model", type=Path, default=DEFAULT_ENGINE, help="raw trtexec .engine")
-    parser.add_argument("--source", "--video", default="nvarguscamerasrc sensor-id=0 ! nvvidconv ! video/x-raw,width=640,height=480,format=BGRx ! videoconvert ! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false'", help="USB index, file or GStreamer pipeline")
+    parser.add_argument("--engine", "--model", type=Path, default=DEFAULT_ENGINE, help="yolo*.engine: bottle/cup, cup*.engine: plastic cup")
+    parser.add_argument("--source", "--video", default="nvarguscamerasrc sensor-id=0 ! nvvidconv ! video/x-raw,width=640,height=480,format=BGRx ! videoconvert ! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false", help="USB index, file or GStreamer pipeline")
     parser.add_argument("--roi", nargs=4, type=int, metavar=("X", "Y", "W", "H"))
     parser.add_argument("--conf", type=float, default=0.25)
     parser.add_argument("--iou", type=float, default=0.45, help="NMS IoU threshold")
