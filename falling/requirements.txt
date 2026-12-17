@@ -1,4 +1,7 @@
-# Jetson Nano, Python 3.8. Keep the working TensorRT 8.x, OpenCV and
-# CUDA 10.2 runtime installed on the board. No PyCUDA or PyTorch needed.
-# See README.md for the import and CUDA memory check.
+# Jetson Nano Python 3.8. Use the board's TensorRT 8.x, CUDA 10.2 and OpenCV.
+# The runtime needs PyCUDA. Export dependencies belong in .venv-export.
 numpy>=1.18.5,<1.24 ; python_version == "3.8"
+pycuda==2022.2.2 ; python_version == "3.8" and platform_machine == "aarch64"
+
+# MQTT transport for cam_node.py (edge-system/common.py)
+paho-mqtt>=1.6,<3

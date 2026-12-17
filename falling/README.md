@@ -1,51 +1,50 @@
-# Jetson Nano · YOLOv8n 플라스틱 컵 검출
+# Jetson Nano · TensorRT 물병과 컵 검출
 
-## Python으로 실행하기
+## Python 실행
 
-기본 실행 파일은 `main.py`다. Jetson Nano의 Ubuntu 20.04, Python 3.8.10, TensorRT 8.0.1.6, CUDA 10.2 환경을 기준으로 한다. TensorRT 바인딩은 기존 사용자의 `~/.local/lib/python3.8/site-packages`에 설치되어 있으므로 해당 계정으로 실행한다. CUDA Runtime의 메모리 할당과 복사는 Python 표준 라이브러리 ctypes를 통해 호출한다. PyCUDA, PyTorch, C++ 빌드는 필요 없다.
-
-### 1. 설치 확인
-
-기존 TensorRT import가 성공한 터미널에서 아래 명령을 실행한다. 모델이나 카메라 없이 GPU 메모리 왕복 복사를 검사한다.
+Jetson Nano에서 Python 3.8, TensorRT 8.0.1.6, CUDA 10.2, PyCUDA 2022.2.2, OpenCV 4.8을 사용한다. 기존 `.venv-jetson`과 2클래스 엔진이 있으면 다시 설치하거나 빌드할 필요가 없다.
 
 ```bash
 cd ~/topst_project/tracking_bottles/falling
-python3 main.py --check
+source .venv-jetson/bin/activate
+export LD_PRELOAD="/usr/lib/aarch64-linux-gnu/libgomp.so.1${LD_PRELOAD:+:$LD_PRELOAD}"
+python main.py --source 0 --show
 ```
 
-마지막 줄이 `CUDA device 0 memory round-trip OK`이면 엔진 생성으로 넘어간다. 이 검사는 엔진 빌드나 실제 추론까지 검증하지 않는다. 현재 확인된 NumPy 1.18.5와 OpenCV 4.8.0을 그대로 쓴다.
+- 화면이 없는 SSH 세션에서는 `--show`를 생략한다. 창에서 `q` 또는 터미널에서 Ctrl+C로 종료한다.
+- `--source`에는 USB 카메라 번호, GStreamer 문자열 또는 영상 파일 경로를 지정한다. `--video`도 같은 옵션이다.
+- 기본 모델은 `yolov8n_2class_320_fp16.engine`이다. `--engine`으로 다른 해상도의 엔진을 선택할 수 있다. 입력은 고정 크기 `[1,3,H,W]`, 출력은 `[1,6,N]`이며 중심 좌표, 너비, 높이, 물병 점수, 컵 점수 순이다. 단일 클래스용 `cup_v8n_320_fp16.engine`과 80클래스 모델은 호환되지 않는다.
+- 기본 설정은 `--conf 0.25 --iou 0.45`이다. `--roi 80 60 480 360`처럼 관심 영역의 x, y, 너비, 높이를 지정하면 이 영역만 표시하고 검출한다.
 
-- TensorRT import가 실패하면 가상환경을 종료하고 `/usr/bin/python3 -c "import tensorrt; print(tensorrt.__file__)"`로 확인한다. sudo로 Python을 실행하지 않는다. 현재 보드의 Python 3.8은 NVIDIA 저장소의 Python 3.6용 python3-libnvinfer 패키지와 맞지 않는다.
-- CUDA 런타임이 로드되지 않으면 `ldconfig -p | grep libcudart`와 `ls /usr/local/cuda/lib64/libcudart.so*`를 확인한다. 해당 경로에 파일이 있으면 `export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"` 후 재시도한다.
-- 가상환경은 선택 사항이다. `python3 -m venv --system-site-packages .venv-jetson`으로 만들고 활성화 후 `python main.py --check`를 다시 실행한다. requirements.txt는 NumPy만 지정하며 TensorRT와 OpenCV는 보드의 설치본을 사용한다.
+## 스레드 간 데이터 전달
 
-### 2. FP16 엔진 생성
+```text
+메인 스레드 (OpenCV)                      추론 스레드 (GPU 0)
+캡처 → ID와 수신 시각 기록 → 대기 프레임 → 처리 프레임
+                                          ↓ 전처리
+                                          ↓ CUDA 복사 및 TensorRT execute_v2
+                                          ↓ 결과 복사 및 클래스별 NMS
+화면 표시 ← 박스 합성 ← 최근 결과 읽기 ← 원본 ID, 시각, 박스, 소요 시간 게시
+```
 
-main.py 옆에 `build_engine.sh`와 `cup_v8n_320.onnx`를 둔다. ONNX는 Git에서 제외되므로 배포 ZIP에서 복사한다. 기존에 같은 Jetson에서 동일 모델로 만든 엔진이 있으면 재사용할 수 있다.
+- 더블 버퍼는 처리 중인 프레임과 가장 최근 대기 프레임의 참조를 보관한다. 처리 중에 입력이 들어오면 대기 프레임만 교체한다. 대기 중인 추론 스레드는 Condition 신호로 깨어난다. GPU 처리 중에는 프레임 잠금을 잡지 않는다.
+- CUDA 컨텍스트와 TensorRT 엔진은 추론 스레드가 생성하고 해제한다. GPU 호출은 이 스레드 안에서 동기적으로 실행한다. 카메라는 결과 잠금을 즉시 얻지 못하면 직전 결과를 재사용한다. 화면에는 별도 복사본을 그린다.
+- 카메라와 스트림은 최신 입력을 우선한다. 로컬 영상 파일은 비교를 위해 매 프레임의 추론이 끝난 후 표시한다. 파일 입력 FPS에는 추론 대기 시간이 포함된다.
+- Frame은 현재 입력 번호, ID는 검출 원본 번호다. Camera FPS는 입력 속도, Infer FPS는 추론 완료 속도다. Time은 전처리부터 후처리까지 걸린 시간이고 Age는 원본 프레임을 읽은 후 경과 시간이다. Objects는 현재 표시한 박스 개수다.
+- 원본과 표시 프레임이 다르면 박스가 이동하는 물체보다 늦을 수 있다. 기본 `--max-age-ms 250`을 넘기면 박스를 숨긴다. 결과가 계속 보이지 않으면 Age와 Time을 확인한다. 값을 크게 하면 오래된 박스가 남는다. 낙하 판정이나 추적은 포함하지 않는다.
+- 종료 요약은 실제로 추론한 프레임만 집계한다. 빠른 움직임은 건너뛸 수 있어 녹화 파일로 검출 성능을 별도로 확인하는 것이 좋다.
+
+## 환경 점검 및 테스트
+
+새 환경은 보드의 OpenCV와 TensorRT를 쓸 수 있도록 `python3 -m venv --system-site-packages .venv-jetson`으로 만든다. 활성화 후 필요한 경우에만 `python -m pip install -r requirements.txt`를 실행한다. PyCUDA를 빌드하려면 CUDA 개발 도구가 필요하다.
 
 ```bash
-bash build_engine.sh 320
-ls -lh cup_v8n_320_fp16.engine
+python -c "import cv2, tensorrt, pycuda.driver, numpy"
+python main.py --video sample.mp4 --show
+python -m unittest -v test_falling
 ```
 
-### 3. 검출 시작
-
-```bash
-# 기본 USB 카메라
-python3 main.py --source 0 --show
-
-# 녹화 영상으로 시험
-python3 main.py --video sample.mp4 --show
-
-# 640 입력 모델 비교
-bash build_engine.sh 640
-python3 main.py --engine cup_v8n_640_fp16.engine --source 0 --show
-
-# 로컬 모의 테스트
-python3 -m unittest -v test_falling
-```
-
-그래픽 화면이 없는 SSH 환경에서는 --show를 생략한다. `--conf 0.25`, `--iou 0.45`, `--roi 80 60 480 360`을 지원한다. CSI는 Argus 및 GStreamer 지원이 필요하며 아래 예시에서 실행 파일만 `python3 main.py`로 바꾼다. 종료는 q 또는 Ctrl+C다.
+모의 테스트에는 NumPy와 OpenCV만 필요하다. 아래 C++ 설명은 별도 단일 클래스 모델용이다.
 
 ---
 
