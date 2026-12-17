@@ -7,3 +7,4 @@
 /**/*.lock
 /**/*.log
 /**/*.json
+/**/*.DS_Store
