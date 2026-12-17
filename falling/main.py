@@ -116,6 +116,7 @@ class YoloDetector:
             import pycuda.autoinit
         import pycuda.driver as cuda
 
+        self.stream = self.done = None
         self.cuda = cuda
         self.logger = trt.Logger(trt.Logger.WARNING)
         self.runtime = trt.Runtime(self.logger)
@@ -153,6 +154,7 @@ class YoloDetector:
         print(f"TensorRT {trt.__version__} | {path.name} | {inp} -> {out} | {names}", flush=True)
 
     def close(self):
+        self.done = self.stream = None
         self.context = None
         for buffer in self.buffers:
             buffer.free()
@@ -160,11 +162,32 @@ class YoloDetector:
         self.engine = None
         self.runtime = None
 
-    def predict(self, frame, conf, iou):
-        blob, transform = preprocess(frame, self.height, self.width, self.dtype)
+    def prepare(self, frame):
+        return preprocess(frame, self.height, self.width, self.dtype)
+
+    def predict(self, frame, conf, iou, prepared=None, overlap=None):
+        """Run one engine at a time. The optional callback may only do CPU work."""
+        blob, transform = prepared if prepared is not None else self.prepare(frame)
+        # Pageable host arrays require synchronous copies.
         self.cuda.memcpy_htod(self.buffers[self.i], blob)
-        if not self.context.execute_v2(self.bindings):
-            raise RuntimeError("TensorRT execute_v2 failed")
+        if overlap is None:
+            if not self.context.execute_v2(self.bindings):
+                raise RuntimeError("TensorRT execute_v2 failed")
+        else:
+            if self.stream is None:
+                self.stream = self.cuda.Stream()
+                self.done = self.cuda.Event(flags=self.cuda.event_flags.DISABLE_TIMING)
+            try:
+                if not self.context.execute_async_v2(bindings=self.bindings,
+                                                     stream_handle=self.stream.handle):
+                    raise RuntimeError("TensorRT execute_async_v2 failed")
+                self.done.record(self.stream)
+                overlap(self.done)
+                self.done.synchronize()
+            except BaseException:
+                # Even a CPU preprocessing failure must drain outstanding GPU work.
+                self.stream.synchronize()
+                raise
         self.cuda.memcpy_dtoh(self.output, self.buffers[self.o])
         return decode(self.output, transform, frame.shape, conf, iou)
 

@@ -45,6 +45,7 @@ def parse_args(argv=None):
     p.add_argument("--conf", type=float, default=0.25)
     p.add_argument("--iou", type=float, default=0.45)
     p.add_argument("--max-age-ms", type=int, default=250, help="Hide stale live overlays after N ms")
+    p.add_argument("--sync", action="store_true", help="Use synchronous TensorRT for comparison")
     p.add_argument("--show", action="store_true")
     p.add_argument("--imgsz", type=int, default=320, help="Only for .pt models")
     p.add_argument("--watch", nargs="+", help="Default: engine labels or person (.pt)")
@@ -122,6 +123,7 @@ class FrameBuffer:
         self.ready = deque()
         self.dropped = 0
         self.closed = False
+        self.cancelled = False
         self.finished = 0
 
     def put(self, number, captured, image) -> Optional[bool]:
@@ -153,7 +155,18 @@ class FrameBuffer:
             self.condition.notify_all()
             return True
 
-    def take(self):
+    def take(self, gpu_done=None):
+        # Only one consumer. Never hold the camera lock across a CUDA call.
+        if gpu_done is not None:
+            while not gpu_done.query():
+                with self.condition:
+                    if self.ready:
+                        break
+                    if self.closed:
+                        return None
+                    self.condition.wait(timeout=0.002)
+            else:
+                return None
         with self.condition:
             self.condition.wait_for(lambda: self.closed or self.ready)
             if not self.ready:
@@ -180,6 +193,7 @@ class FrameBuffer:
         with self.condition:
             self.closed = True
             if not drain:
+                self.cancelled = True
                 while self.ready:
                     index, _, _ = self.ready.popleft()
                     self.states[index] = BufferState.NOTHING
@@ -308,10 +322,13 @@ class Detector:
             self.model.close()
         self.model = None
 
-    def predict(self, image, conf):
+    def predict(self, image, conf, prepared=None, overlap=None):
         if self.path.suffix == ".engine":
             h, w = image.shape[:2]
-            boxes = self.model.predict(image, conf, self.args.iou)
+            if self.args.sync:
+                boxes = self.model.predict(image, conf, self.args.iou)
+            else:
+                boxes = self.model.predict(image, conf, self.args.iou, prepared, overlap)
             return tuple((self.model.labels[k], float(score),
                           [round(x1/w, 4), round(y1/h, 4), round(x2/w, 4), round(y2/h, 4)])
                          for x1, y1, x2, y2, score, k in boxes)
@@ -335,6 +352,9 @@ class CameraNode:
         self.mqtt_ready = threading.Event()
         self.mqtt_error = None
         self.frames = FrameBuffer()
+        self.prefetched = None
+        source = args.source
+        self.recording = not source.isdigit() and "!" not in source and Path(source).is_file()
         self.box_lock = threading.Lock()
         self.results = BoxBuffer(self.state)
         self.cache = BoxBuffer(self.state)
@@ -495,6 +515,9 @@ class CameraNode:
             self.error = f"{type(exc).__name__}: {exc}"
         finally:
             try:
+                if self.prefetched is not None:
+                    self.frames.release(self.prefetched[0][0])
+                    self.prefetched = None
                 if self.detector is not None:
                     self.detector.close()
                     self.detector = None
@@ -512,22 +535,48 @@ class CameraNode:
                 self.frames.close()
                 self.ready.set()
 
+    def prefetch(self, gpu_done):
+        """Prepare at most one live frame without touching active device buffers."""
+        if self.recording:
+            return
+        item = self.frames.take(gpu_done)
+        if item is None:
+            return
+        try:
+            started = time.monotonic()
+            prepared = self.detector.model.prepare(item[3])
+            self.prefetched = (item, self.detector, prepared, time.monotonic() - started)
+        except BaseException:
+            self.frames.release(item[0])
+            raise
+
     def process_frames(self):
         total = hits = 0
         score_sum = 0.0
         samples = deque([time.monotonic()], maxlen=11)
         while True:
-            item = self.frames.take()
-            if item is None:
-                break
+            if self.prefetched is None:
+                item = self.frames.take()
+                if item is None:
+                    break
+                owner, prepared, prep_seconds = None, None, 0.0
+            else:
+                item, owner, prepared, prep_seconds = self.prefetched
+                self.prefetched = None
+                if self.frames.cancelled:
+                    self.frames.release(item[0])
+                    break
             index, number, captured, frame = item
             completed = None
             try:
                 self.apply_commands()
+                # An MQTT model switch can change the input shape or dtype.
+                if owner is not self.detector:
+                    prepared, prep_seconds = None, 0.0
                 start = time.monotonic()
-                boxes = self.detector.predict(frame, self.state["conf"])
+                boxes = self.detector.predict(frame, self.state["conf"], prepared, self.prefetch)
                 end = time.monotonic()
-                latency_ms = (end - start) * 1000
+                latency_ms = (prep_seconds + end - start) * 1000
                 samples.append(end)
                 fps = (len(samples) - 1) / max(end - samples[0], 1e-9)
                 total += 1
@@ -557,7 +606,7 @@ class CameraNode:
     def capture(self):
         # Local recordings are processed losslessly for reproducible MQTT events.
         source = self.args.source
-        recording = not source.isdigit() and "!" not in source and Path(source).is_file()
+        recording = self.recording
         samples = deque(maxlen=11)
         last_report = None
         display_image = None

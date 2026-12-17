@@ -49,7 +49,7 @@ class CameraTests(unittest.TestCase):
             yolo.predict.assert_called_once_with(None, imgsz=320, conf=.4, iou=.6, verbose=False)
 
     def test_inference_events_and_cleanup(self):
-        args = cam.parse_args(["--video", __file__, "--engine", "yolov26.engine",
+        args = cam.parse_args(["--sync", "--video", __file__, "--engine", "yolov26.engine",
                                "--roi", "10", "10", "160", "120", "--iou", ".6",
                                "--show"])
         mqtt = MagicMock()
@@ -236,6 +236,62 @@ class CameraTests(unittest.TestCase):
         shared.write([], 5, 1.4, 10, 80, node.state)
         cache.poll(shared, node.box_lock)
         self.assertEqual(cache.count, 0)
+
+    def async_pair(self):
+        node = self.mqtt_node(["--source", "0"])
+        for i in (1, 2):
+            node.frames.put(i, 0, np.full((30, 40, 3), i, np.uint8))
+        node.frames.close(drain=True)
+        model = object.__new__(cam.vision.YoloDetector)
+        model.context, model.cuda = MagicMock(), MagicMock()
+        model.stream = model.done = None
+        model.cuda.Event.return_value.query.return_value = False
+        model.buffers = [MagicMock(), MagicMock()]
+        model.bindings, model.i, model.o = [1, 2], 0, 1
+        model.output = np.zeros((1, 6, 10), np.float32)
+        model.labels = cam.vision.LABELS
+        model.prepare = MagicMock()
+        return node, model
+
+    def test_async_prepares_second_frame_before_first_readback(self):
+        node, model = self.async_pair()
+        log = []
+        def prepare(frame):
+            value = int(frame[0, 0, 0])
+            log.append(("prepare", value))
+            return value, None
+
+        model.prepare.side_effect = prepare
+        model.cuda.memcpy_htod.side_effect = lambda dst, src: log.append(("upload", src))
+        model.context.execute_async_v2.side_effect = lambda **kw: log.append("launch") or True
+        event = model.cuda.Event.return_value
+        event.synchronize.side_effect = lambda: log.append("wait")
+        model.cuda.memcpy_dtoh.side_effect = lambda *_: log.append("read")
+        with patch.object(cam.vision, "YoloDetector", return_value=model), patch.object(cam.vision, "decode", return_value=[]):
+            node.infer()
+        self.assertIsNone(node.error)
+        self.assertEqual(log, [("prepare", 1), ("upload", 1), "launch", ("prepare", 2),
+                               "wait", "read", ("upload", 2), "launch", "wait", "read"])
+        model.cuda.Stream.assert_called_once()
+        event.record.assert_called_with(model.cuda.Stream.return_value)
+        self.assertEqual(node.frames.finished, 2)
+        self.assertEqual(node.frames.states, [cam.BufferState.NOTHING] * 2)
+
+    def test_async_error_drains_gpu_and_releases_both_slots(self):
+        node, model = self.async_pair()
+        model.prepare.side_effect = [(1, None), RuntimeError("preprocessing failed")]
+        with patch.object(cam.vision, "YoloDetector", return_value=model):
+            node.infer()
+        self.assertIn("preprocessing failed", node.error)
+        model.cuda.Stream.return_value.synchronize.assert_called_once()
+        model.cuda.memcpy_dtoh.assert_not_called()
+        self.assertEqual(node.frames.states, [cam.BufferState.NOTHING] * 2)
+
+    def test_gpu_completion_does_not_require_next_camera_frame(self):
+        buf = cam.FrameBuffer()
+        event = MagicMock()
+        event.query.side_effect = [False, True]
+        self.assertIsNone(buf.take(event))
 
     def test_live_capture_and_mqtt_continue_during_inference(self):
         node = self.mqtt_node(["--source", "0", "--need", "1", "--miss", "1"])
