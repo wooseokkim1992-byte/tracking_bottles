@@ -8,9 +8,9 @@ MQTT zones and event boxes are normalized to the transmitted ROI image.
 import argparse
 import base64
 import sys
-import threading
+from collections import deque
 import time
-from contextlib import ExitStack, closing
+from contextlib import closing
 from pathlib import Path
 from queue import Empty, SimpleQueue
 
@@ -31,16 +31,16 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--name", default="cam1")
     p.add_argument("--engine", "--model", type=Path, default=vision.DEFAULT_ENGINE,
-                   help="2-class TensorRT engine or optional Ultralytics .pt")
+                   help="yolo*.engine (bottle/cup), cup*.engine (plastic cup), or Ultralytics .pt")
     p.add_argument("--source", "--video", default="csi",
                    help="csi (default), USB index, video file or GStreamer pipeline")
     p.add_argument("--roi", nargs=4, type=int, metavar=("X", "Y", "W", "H"))
     p.add_argument("--conf", type=float, default=0.25)
     p.add_argument("--iou", type=float, default=0.45)
-    p.add_argument("--max-age-ms", type=int, default=250, help="Hide stale live overlays")
+    p.add_argument("--max-age-ms", type=int, help=argparse.SUPPRESS)
     p.add_argument("--show", action="store_true")
     p.add_argument("--imgsz", type=int, default=320, help="Only for .pt models")
-    p.add_argument("--watch", nargs="+", help="Default: bottle cup (.engine), person (.pt)")
+    p.add_argument("--watch", nargs="+", help="Default: engine labels or person (.pt)")
     p.add_argument("--need", type=int, default=2)
     p.add_argument("--miss", type=int, default=5)
     args = p.parse_args(argv)
@@ -48,16 +48,28 @@ def parse_args(argv=None):
         p.error("Use a .engine or .pt file")
     if not 0 <= args.conf < 1 or not 0 < args.iou <= 1:
         p.error("Use 0 <= conf < 1 and 0 < iou <= 1")
-    if args.max_age_ms < 0 or min(args.need, args.miss, args.imgsz) < 1:
-        p.error("Use nonnegative max-age-ms and positive need, miss and imgsz")
+    if args.max_age_ms is not None:
+        print("--max-age-ms is ignored for synchronous inference", file=sys.stderr)
+    if min(args.need, args.miss, args.imgsz) < 1:
+        p.error("Use positive need, miss and imgsz")
     if args.roi and (min(args.roi[:2]) < 0 or min(args.roi[2:]) <= 0):
         p.error("ROI needs nonnegative X,Y and positive W,H")
     if args.source == "csi":
         args.source = CSI
-    if args.watch is None:
-        args.watch = list(vision.LABELS.values()) if args.engine.suffix == ".engine" else ["person"]
+    args.auto_watch = args.watch is None
+    if args.auto_watch:
+        try:
+            args.watch = default_watch(args.engine)
+        except RuntimeError as exc:
+            p.error(str(exc))
     args.watch = list(dict.fromkeys(args.watch))
     return args
+
+
+def default_watch(path):
+    if path.suffix == ".engine":
+        return list(vision.labels_for_engine(path).values())
+    return ["person"]
 
 
 def load_mqtt():
@@ -87,24 +99,12 @@ def in_zone(box, zone):
 
 
 class Detector:
-    """Keep TensorRT allocations and CUDA context on the inference thread."""
+    """Use main.py's detector and its CUDA context on the calling thread."""
     def __init__(self, path, args):
         self.path = path
         self.args = args
-        self.resources = ExitStack()
         if path.suffix == ".engine":
-            import pycuda.driver as cuda
-            cuda.init()
-            context = cuda.Device(0).retain_primary_context()
-            context.push()
-            self.resources.callback(context.detach)
-            self.resources.callback(context.pop)
-            try:
-                self.model = vision.YoloDetector(path)
-            except Exception:
-                self.resources.close()
-                raise
-            self.resources.callback(self.model.close)
+            self.model = vision.YoloDetector(path)
         elif path.suffix == ".pt":
             from ultralytics import YOLO
             self.model = YOLO(str(path))
@@ -125,12 +125,11 @@ class Detector:
                                               result.boxes.conf.tolist(), result.boxes.cls.tolist()))
 
 
-class CameraNode(threading.Thread):
+class CameraNode:
     def __init__(self, args, mqtt):
-        super().__init__(name="camera-inference")
         self.args = args
         self.mqtt = mqtt
-        self.shared = vision.Exchange()
+        self.auto_watch = args.auto_watch
         self.commands = SimpleQueue()
         self.state = dict(conf=args.conf, watch=args.watch, zone=[0, 0, 1, 1], model=str(args.engine))
         self.seen, self.gone, self.since = {}, {}, {}
@@ -159,6 +158,7 @@ class CameraNode(threading.Thread):
                     new["conf"] = conf
                 watch = changes.get("watch")
                 if isinstance(watch, list) and all(isinstance(v, str) for v in watch):
+                    self.auto_watch = False
                     new["watch"] = list(dict.fromkeys(watch))
                 zone = changes.get("zone")
                 if (isinstance(zone, list) and len(zone) == 4
@@ -174,9 +174,11 @@ class CameraNode(threading.Thread):
                 except Exception as exc:
                     print(f"Model change failed: {exc}")
                 else:
-                    self.detector.resources.close()
                     self.detector = replacement
                     new["model"] = str(path)
+                    if self.auto_watch:
+                        new["watch"] = default_watch(path)
+                    self.last_status = None
             if new["zone"] != self.state["zone"] or new["model"] != self.state["model"]:
                 self.seen.clear()
                 self.gone.clear()
@@ -186,10 +188,9 @@ class CameraNode(threading.Thread):
                     counters.pop(label, None)
             self.state = new
 
-    def events(self, image, result, now):
-        # Count each completed inference once. Never count repeated or expired overlays.
+    def events(self, image, boxes, latency_ms, now):
         for label in self.state["watch"]:
-            hits = [(score, box) for name, score, box in result.boxes
+            hits = [(score, box) for name, score, box in boxes
                     if name == label and in_zone(box, self.state["zone"])]
             self.seen[label] = self.seen.get(label, 0) + 1 if hits else 0
             self.gone[label] = 0 if hits else self.gone.get(label, 0) + 1
@@ -200,7 +201,7 @@ class CameraNode(threading.Thread):
                     continue
                 self.since[label] = now
                 event = dict(kind="enter", conf=round(score, 3), box=box, count=len(hits),
-                             infer_ms=round(result.latency_ms),
+                             infer_ms=round(latency_ms),
                              image=base64.b64encode(snap.tobytes()).decode())
             elif label in self.since and self.gone[label] >= self.args.miss:
                 event = dict(kind="leave", dwell=round(now - self.since.pop(label), 1))
@@ -212,41 +213,46 @@ class CameraNode(threading.Thread):
             self.client.publish(self.topic("event"), self.mqtt.pack(event), qos=1)
             print(event["kind"], label, event["id"], flush=True)
 
-    def run(self):
-        rate = vision.Rate()
-        try:
-            self.detector = Detector(self.args.engine, self.args)
-            try:
-                while True:
-                    frame = self.shared.take()
-                    if frame is None:
-                        break
-                    self.apply_commands()
-                    start = time.monotonic()
-                    boxes = self.detector.predict(frame.image, self.state["conf"])
-                    end = time.monotonic()
-                    result = vision.Result(frame.number, frame.captured, frame.image.shape,
-                                           boxes, rate.update(end), (end - start) * 1000)
-                    now = time.time()
-                    self.events(frame.image, result, now)
-                    if self.last_status is None or end - self.last_status >= 5:
-                        self.last_status = end
-                        status = dict(self.state, cam=self.args.name, online=True, count=len(boxes),
-                                      fps=round(result.fps, 1), infer_ms=round(result.latency_ms),
-                                      temp=temperature(), present=sorted(self.since), ts=round(now, 3))
-                        self.client.publish(self.topic("status"), self.mqtt.pack(status), qos=1, retain=True)
-                    self.shared.post(result)
-            finally:
-                self.detector.resources.close()
-        except Exception as exc:
-            self.shared.error = f"{type(exc).__name__}: {exc}"
-        finally:
-            self.shared.stop()
+    def capture(self):
+        total = hits = 0
+        score_sum = 0.0
+        last_report = time.monotonic()
+        samples = deque([last_report], maxlen=11)
+        with closing(vision.frames(self.args.source)) as stream:
+            for image in stream:
+                self.apply_commands()
+                frame = vision.crop(image, self.args.roi)
+                start = time.monotonic()
+                boxes = self.detector.predict(frame, self.state["conf"])
+                end = time.monotonic()
+                latency_ms = (end - start) * 1000
+                samples.append(end)
+                fps = (len(samples) - 1) / max(end - samples[0], 1e-9)
+                total += 1
+                if boxes:
+                    hits += 1
+                    score_sum += max(score for _, score, _ in boxes)
+                # The JPEG, event and preview always describe the same ROI.
+                now = time.time()
+                self.events(frame, boxes, latency_ms, now)
+                if self.last_status is None or end - self.last_status >= 5:
+                    self.last_status = end
+                    status = dict(self.state, cam=self.args.name, online=True, count=len(boxes),
+                                  fps=round(fps, 1), infer_ms=round(latency_ms),
+                                  temp=temperature(), present=sorted(self.since), ts=round(now, 3))
+                    self.client.publish(self.topic("status"), self.mqtt.pack(status), qos=1, retain=True)
+                stats = f"Frame: {total}   FPS: {fps:.1f}   Objects: {len(boxes)}"
+                if total == 1 or end - last_report >= 2:
+                    print(stats, [(name, round(score, 3)) for name, score, _ in boxes], flush=True)
+                    last_report = end
+                if self.display(frame.copy(), boxes, stats):
+                    break
+        if total:
+            mean = f"{score_sum/hits:.3f}" if hits else "N/A"
+            print(f"Frames with detections: {hits}/{total} ({hits/total:.1%}) | "
+                  f"Mean top confidence on detected frames: {mean}")
 
-    def display(self, frame, fps, result):
-        now = time.monotonic()
-        boxes = vision.visible_boxes(result, frame, now, self.args.max_age_ms)
-        image = frame.image.copy()
+    def display(self, image, boxes, stats):
         h, w = image.shape[:2]
         state = self.state
         x, y, right, bottom = state["zone"]
@@ -258,73 +264,39 @@ class CameraNode(threading.Thread):
             cv2.rectangle(image, p1, (int(box[2]*w), int(box[3]*h)), color, 2)
             cv2.putText(image, f"{label} {score:.2f}", (p1[0], max(16, p1[1]-5)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
-        stats = f"{self.args.name}  Frame: {frame.number}  FPS: {fps:.1f}  Objects: {len(boxes)}"
-        detail = "Inference: waiting" if result is None else (
-            f"Infer FPS: {result.fps:.1f}  ID: {result.number}  Time: {result.latency_ms:.0f} ms  "
-            f"Age: {(now-result.captured)*1000:.0f} ms")
-        for pos, line in enumerate((stats, detail)):
-            cv2.putText(image, line, (6, h-28+pos*20), cv2.FONT_HERSHEY_SIMPLEX,
-                        min(.46, w/1200), (255, 255, 255), 1, cv2.LINE_AA)
-        ok, jpeg = cv2.imencode(".jpg", cv2.resize(image, (480, 360)), [cv2.IMWRITE_JPEG_QUALITY, 60])
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        # Keep dashboard zone coordinates aligned with the ROI (no header padding).
+        dashboard = cv2.resize(image, (480, 360))
+        cv2.putText(dashboard, stats, (6, 350), font, .45, (255, 255, 255), 1, cv2.LINE_AA)
+        ok, jpeg = cv2.imencode(".jpg", dashboard, [cv2.IMWRITE_JPEG_QUALITY, 60])
         if ok:
             self.client.publish(self.topic("frame"), jpeg.tobytes(), qos=0)
         if self.args.show:
-            cv2.imshow(self.args.name, image)
+            view = cv2.copyMakeBorder(image, 32, 0, 0, 0, cv2.BORDER_CONSTANT, value=(25, 25, 25))
+            width = cv2.getTextSize(stats, font, 1, 1)[0][0]
+            scale = min(0.6, max(0.1, (w - 18) / width))
+            cv2.putText(view, stats, (9, 22), font, scale, (255, 255, 255), 1, cv2.LINE_AA)
+            cv2.imshow(self.args.name, view)
             return cv2.waitKey(1) & 255 == ord("q")
         return False
-
-    def capture(self):
-        source = self.args.source
-        live = source.isdigit() or "!" in source or not Path(source).is_file()
-        rate = vision.Rate()
-        result = None
-        number = 0
-        while not self.shared.stopped:
-            with closing(vision.frames(source)) as stream:
-                for image in stream:
-                    if self.shared.stopped:
-                        return
-                    number += 1
-                    now = time.monotonic()
-                    frame = vision.Frame(number, now, vision.crop(image, self.args.roi))
-                    if not live:
-                        self.shared.completed.clear()
-                        if self.shared.stopped:
-                            return
-                    self.shared.publish(frame)
-                    if live:
-                        result = self.shared.poll(result)
-                    else:
-                        self.shared.completed.wait()
-                        if self.shared.error:
-                            return
-                        result = self.shared.result
-                    if self.display(frame, rate.update(now), result):
-                        return
-            if live:
-                return
-            # Repeat local video files as in the original MQTT camera node.
 
     def serve(self):
         offline = self.mqtt.pack({"cam": self.args.name, "online": False})
         self.client = self.mqtt.connect(self.args.name, self.on_message,
                                         [self.topic("cmd"), self.mqtt.topic("all", "cmd")],
                                         (self.topic("status"), offline))
-        self.start()
         try:
+            self.detector = Detector(self.args.engine, self.args)
             self.capture()
         except KeyboardInterrupt:
             pass
         finally:
-            self.shared.stop()
-            self.join()
+            self.detector = None
             self.client.publish(self.topic("status"), offline, qos=1, retain=True)
             self.client.disconnect()
             self.client.loop_stop()
             if self.args.show:
                 cv2.destroyAllWindows()
-        if self.shared.error:
-            raise RuntimeError(self.shared.error)
 
 
 if __name__ == "__main__":
