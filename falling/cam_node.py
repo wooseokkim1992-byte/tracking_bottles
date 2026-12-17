@@ -1,6 +1,8 @@
 """Jetson MQTT camera node. Run from falling/ with common.py and config.json
 in this directory or in ../edge-system/. ROI coordinates are source pixels.
 MQTT zones and event boxes are normalized to the transmitted ROI image.
+Live capture publishes the latest preview even while inference is busy.
+Events use the original inference image. Local files process every frame.
 
     python cam_node.py --name cam1 --engine yolov26_480x640_fp16.engine --show
     python cam_node.py --source 0 --model yolov8n.pt --watch person --imgsz 320
@@ -10,11 +12,13 @@ import base64
 import sys
 from collections import deque
 import time
+import threading
 from contextlib import closing
 from pathlib import Path
 from queue import Empty, SimpleQueue
 
 import cv2
+import numpy as np
 
 if __package__:
     from . import main as vision
@@ -37,7 +41,7 @@ def parse_args(argv=None):
     p.add_argument("--roi", nargs=4, type=int, metavar=("X", "Y", "W", "H"))
     p.add_argument("--conf", type=float, default=0.25)
     p.add_argument("--iou", type=float, default=0.45)
-    p.add_argument("--max-age-ms", type=int, help=argparse.SUPPRESS)
+    p.add_argument("--max-age-ms", type=int, default=250, help="Hide stale live overlays after N ms")
     p.add_argument("--show", action="store_true")
     p.add_argument("--imgsz", type=int, default=320, help="Only for .pt models")
     p.add_argument("--watch", nargs="+", help="Default: engine labels or person (.pt)")
@@ -48,8 +52,8 @@ def parse_args(argv=None):
         p.error("Use a .engine or .pt file")
     if not 0 <= args.conf < 1 or not 0 < args.iou <= 1:
         p.error("Use 0 <= conf < 1 and 0 < iou <= 1")
-    if args.max_age_ms is not None:
-        print("--max-age-ms is ignored for synchronous inference", file=sys.stderr)
+    if args.max_age_ms < 0:
+        p.error("Use nonnegative max-age-ms")
     if min(args.need, args.miss, args.imgsz) < 1:
         p.error("Use positive need, miss and imgsz")
     if args.roi and (min(args.roi[:2]) < 0 or min(args.roi[2:]) <= 0):
@@ -98,18 +102,130 @@ def in_zone(box, zone):
     return zone[0] <= cx <= zone[2] and zone[1] <= cy <= zone[3]
 
 
+class FrameBuffer:
+    """Single producer/consumer. Only the pending slot may be overwritten."""
+
+    def __init__(self):
+        self.condition = threading.Condition()
+        self.slots = None
+        self.read_index = 0
+        self.pending = None
+        self.closed = False
+        self.finished = 0
+
+    def put(self, number, captured, image):
+        if self.slots is None:
+            self.slots = np.empty((2,) + image.shape, dtype=image.dtype)
+        if image.shape != self.slots.shape[1:] or image.dtype != self.slots.dtype:
+            raise RuntimeError("Camera format changed. Restart with a fixed resolution.")
+        with self.condition:
+            if self.closed:
+                return False
+            # Withdraw the pending slot so take() cannot select it during copy.
+            self.pending = None
+            index = 1 - self.read_index
+        np.copyto(self.slots[index], image)
+        with self.condition:
+            if self.closed:
+                return False
+            self.pending = (index, number, captured)
+            self.condition.notify()
+            return True
+
+    def take(self):
+        with self.condition:
+            self.condition.wait_for(lambda: self.closed or self.pending is not None)
+            if self.pending is None:
+                return None
+            self.read_index, number, captured = self.pending
+            self.pending = None
+            return number, captured, self.slots[self.read_index]
+
+    def complete(self, number):
+        with self.condition:
+            self.finished = number
+            self.condition.notify_all()
+
+    def wait_for_result(self, number):
+        with self.condition:
+            self.condition.wait_for(lambda: self.closed or self.finished >= number)
+            return self.finished >= number
+
+    def close(self, drain=False):
+        with self.condition:
+            self.closed = True
+            if not drain:
+                self.pending = None
+            self.condition.notify_all()
+
+
+class BoxBuffer:
+    """Fixed display storage. MQTT events and status use all predictions."""
+    CAPACITY = 100
+
+    def __init__(self, state):
+        # Store references to class names so .pt models can use arbitrary labels.
+        self.data = np.empty(self.CAPACITY, dtype=[
+            ("label", object), ("score", np.float32), ("box", np.float64, (4,))
+        ])
+        self.count = self.number = 0
+        self.captured = self.fps = self.latency = 0.0
+        self.state = state
+
+    def write(self, boxes, number, captured, fps, latency, state):
+        self.count = len(boxes)
+        for i, box in enumerate(boxes):
+            self.data[i] = box
+        self.number, self.captured = number, captured
+        self.fps, self.latency, self.state = fps, latency, state
+
+    def poll(self, shared, lock):
+        if not lock.acquire(blocking=False):
+            return False
+        try:
+            if shared.number == self.number:
+                return False
+            n = shared.count
+            np.copyto(self.data[:n], shared.data[:n])
+            self.count, self.number = n, shared.number
+            self.captured, self.fps = shared.captured, shared.fps
+            self.latency, self.state = shared.latency, shared.state
+            return True
+        finally:
+            lock.release()
+
+    def visible(self, number, now, max_age_ms):
+        if self.number != number and (now - self.captured) * 1000 > max_age_ms:
+            return self.data[:0]
+        return self.data[:self.count]
+
+
+def open_cuda():
+    import pycuda.driver as cuda
+    cuda.init()
+    # Use the same primary context as PyTorch when switching between .pt and .engine.
+    context = cuda.Device(0).retain_primary_context()
+    context.push()
+    return context
+
+
 class Detector:
     """Use main.py's detector and its CUDA context on the calling thread."""
     def __init__(self, path, args):
         self.path = path
         self.args = args
         if path.suffix == ".engine":
-            self.model = vision.YoloDetector(path)
+            self.model = vision.YoloDetector(path, autoinit=False)
         elif path.suffix == ".pt":
             from ultralytics import YOLO
             self.model = YOLO(str(path))
         else:
             raise ValueError("Expected .engine or .pt")
+
+    def close(self):
+        if self.path.suffix == ".engine":
+            self.model.close()
+        self.model = None
 
     def predict(self, image, conf):
         if self.path.suffix == ".engine":
@@ -133,6 +249,13 @@ class CameraNode:
         self.commands = SimpleQueue()
         self.state = dict(conf=args.conf, watch=args.watch, zone=[0, 0, 1, 1], model=str(args.engine))
         self.seen, self.gone, self.since = {}, {}, {}
+        self.frames = FrameBuffer()
+        self.box_lock = threading.Lock()
+        self.results = BoxBuffer(self.state)
+        self.cache = BoxBuffer(self.state)
+        self.dashboard = np.empty((360, 480, 3), dtype=np.uint8)
+        self.ready = threading.Event()
+        self.detector = self.cuda_context = self.error = None
         self.count = 0
         self.last_status = None
 
@@ -170,10 +293,12 @@ class CameraNode:
                     path = Path(cmd["model"])
                     if path.name != cmd["model"] or not path.is_file():
                         raise ValueError("Use an existing model filename in the working directory")
-                    replacement = Detector(path, self.args)
+                    replacement = self.load_detector(path)
                 except Exception as exc:
                     print(f"Model change failed: {exc}")
                 else:
+                    if self.detector is not None:
+                        self.detector.close()
                     self.detector = replacement
                     new["model"] = str(path)
                     if self.auto_watch:
@@ -213,48 +338,121 @@ class CameraNode:
             self.client.publish(self.topic("event"), self.mqtt.pack(event), qos=1)
             print(event["kind"], label, event["id"], flush=True)
 
-    def capture(self):
+    def load_detector(self, path):
+        if path.suffix == ".engine" and self.cuda_context is None:
+            self.cuda_context = open_cuda()
+        return Detector(path, self.args)
+
+    def infer(self):
+        """Own model changes, CUDA and all MQTT event counters on this thread."""
+        try:
+            self.detector = self.load_detector(self.args.engine)
+            self.ready.set()
+            self.process_frames()
+        except BaseException as exc:
+            # Do not transfer a traceback holding GPU resources across threads.
+            self.error = f"{type(exc).__name__}: {exc}"
+        finally:
+            try:
+                if self.detector is not None:
+                    self.detector.close()
+                    self.detector = None
+            except Exception as exc:
+                self.error = self.error or f"Detector cleanup: {exc}"
+            finally:
+                try:
+                    if self.cuda_context is not None:
+                        try:
+                            self.cuda_context.pop()
+                        finally:
+                            self.cuda_context.detach()
+                except Exception as exc:
+                    self.error = self.error or f"CUDA cleanup: {exc}"
+                self.frames.close()
+                self.ready.set()
+
+    def process_frames(self):
         total = hits = 0
         score_sum = 0.0
-        last_report = time.monotonic()
-        samples = deque([last_report], maxlen=11)
-        with closing(vision.frames(self.args.source)) as stream:
-            for image in stream:
-                self.apply_commands()
-                frame = vision.crop(image, self.args.roi)
-                start = time.monotonic()
-                boxes = self.detector.predict(frame, self.state["conf"])
-                end = time.monotonic()
-                latency_ms = (end - start) * 1000
-                samples.append(end)
-                fps = (len(samples) - 1) / max(end - samples[0], 1e-9)
-                total += 1
-                if boxes:
-                    hits += 1
-                    score_sum += max(score for _, score, _ in boxes)
-                # The JPEG, event and preview always describe the same ROI.
-                now = time.time()
-                self.events(frame, boxes, latency_ms, now)
-                if self.last_status is None or end - self.last_status >= 5:
-                    self.last_status = end
-                    status = dict(self.state, cam=self.args.name, online=True, count=len(boxes),
-                                  fps=round(fps, 1), infer_ms=round(latency_ms),
-                                  temp=temperature(), present=sorted(self.since), ts=round(now, 3))
-                    self.client.publish(self.topic("status"), self.mqtt.pack(status), qos=1, retain=True)
-                stats = f"Frame: {total}   FPS: {fps:.1f}   Objects: {len(boxes)}"
-                if total == 1 or end - last_report >= 2:
-                    print(stats, [(name, round(score, 3)) for name, score, _ in boxes], flush=True)
-                    last_report = end
-                if self.display(frame.copy(), boxes, stats):
-                    break
+        samples = deque([time.monotonic()], maxlen=11)
+        while True:
+            item = self.frames.take()
+            if item is None:
+                break
+            number, captured, frame = item
+            self.apply_commands()
+            start = time.monotonic()
+            boxes = self.detector.predict(frame, self.state["conf"])
+            end = time.monotonic()
+            latency_ms = (end - start) * 1000
+            samples.append(end)
+            fps = (len(samples) - 1) / max(end - samples[0], 1e-9)
+            total += 1
+            if boxes:
+                hits += 1
+                score_sum += max(score for _, score, _ in boxes)
+
+            # Limit the overlay only. Keep all boxes for the zone and MQTT counts.
+            overlay = boxes
+            if len(boxes) > BoxBuffer.CAPACITY:
+                overlay = sorted(boxes, key=lambda b: b[1], reverse=True)[:BoxBuffer.CAPACITY]
+            with self.box_lock:
+                self.results.write(overlay, number, captured, fps, latency_ms, self.state)
+
+            # Frame ownership lasts until the next take(), including JPEG encoding.
+            now = time.time()
+            self.events(frame, boxes, latency_ms, now)
+            if self.last_status is None or end - self.last_status >= 5:
+                self.last_status = end
+                status = dict(self.state, cam=self.args.name, online=True, count=len(boxes),
+                              fps=round(fps, 1), infer_ms=round(latency_ms),
+                              temp=temperature(), present=sorted(self.since), ts=round(now, 3))
+                self.client.publish(self.topic("status"), self.mqtt.pack(status), qos=1, retain=True)
+            self.frames.complete(number)
         if total:
             mean = f"{score_sum/hits:.3f}" if hits else "N/A"
             print(f"Frames with detections: {hits}/{total} ({hits/total:.1%}) | "
                   f"Mean top confidence on detected frames: {mean}")
 
+    def capture(self):
+        # Local recordings are processed losslessly for reproducible MQTT events.
+        source = self.args.source
+        recording = not source.isdigit() and "!" not in source and Path(source).is_file()
+        samples = deque(maxlen=11)
+        last_report = None
+        display_image = None
+        cache = self.cache
+        with closing(vision.frames(source)) as stream:
+            for number, image in enumerate(stream, 1):
+                captured = time.monotonic()
+                frame = vision.crop(image, self.args.roi)
+                if not self.frames.put(number, captured, frame):
+                    break
+                if recording and not self.frames.wait_for_result(number):
+                    break
+                cache.poll(self.results, self.box_lock)
+                now = time.monotonic()
+                boxes = cache.visible(number, now, self.args.max_age_ms)
+                samples.append(captured)
+                fps = (len(samples) - 1) / max(captured - samples[0], 1e-9)
+                stats = f"Frame: {number}  FPS: {fps:.1f}  Infer: {cache.fps:.1f}  Objects: {len(boxes)}"
+                if last_report is None or now - last_report >= 2:
+                    age = f"{(now-cache.captured)*1000:.0f}ms" if cache.number else "waiting"
+                    print(stats, f"ID: {cache.number} Age: {age}",
+                          [(name, round(float(score), 3)) for name, score, _ in boxes], flush=True)
+                    last_report = now
+                if display_image is None:
+                    display_image = np.empty_like(frame)
+                np.copyto(display_image, frame)
+                if self.display(display_image, boxes, stats):
+                    break
+            else:
+                return True
+        return False
+
     def display(self, image, boxes, stats):
         h, w = image.shape[:2]
-        state = self.state
+        state = self.cache.state
         x, y, right, bottom = state["zone"]
         cv2.rectangle(image, (int(x*w), int(y*h)), (int(right*w)-1, int(bottom*h)-1), (0, 215, 255), 1)
         for label, score, box in boxes:
@@ -266,7 +464,7 @@ class CameraNode:
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
         font = cv2.FONT_HERSHEY_SIMPLEX
         # Keep dashboard zone coordinates aligned with the ROI (no header padding).
-        dashboard = cv2.resize(image, (480, 360))
+        dashboard = cv2.resize(image, (480, 360), dst=self.dashboard)
         cv2.putText(dashboard, stats, (6, 350), font, .45, (255, 255, 255), 1, cv2.LINE_AA)
         ok, jpeg = cv2.imencode(".jpg", dashboard, [cv2.IMWRITE_JPEG_QUALITY, 60])
         if ok:
@@ -286,17 +484,28 @@ class CameraNode:
                                         [self.topic("cmd"), self.mqtt.topic("all", "cmd")],
                                         (self.topic("status"), offline))
         try:
-            self.detector = Detector(self.args.engine, self.args)
-            self.capture()
+            worker = threading.Thread(target=self.infer, name="Inference")
+            worker.start()
+            drain = False
+            try:
+                self.ready.wait()
+                if not self.error:
+                    drain = self.capture()
+            finally:
+                self.frames.close(drain=drain)
+                worker.join()
+            if self.error:
+                raise RuntimeError("Inference failed: " + self.error)
         except KeyboardInterrupt:
             pass
         finally:
-            self.detector = None
-            self.client.publish(self.topic("status"), offline, qos=1, retain=True)
-            self.client.disconnect()
-            self.client.loop_stop()
-            if self.args.show:
-                cv2.destroyAllWindows()
+            try:
+                self.client.publish(self.topic("status"), offline, qos=1, retain=True)
+            finally:
+                self.client.disconnect()
+                self.client.loop_stop()
+                if self.args.show:
+                    cv2.destroyAllWindows()
 
 
 if __name__ == "__main__":

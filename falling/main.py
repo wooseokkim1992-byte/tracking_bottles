@@ -105,14 +105,15 @@ def decode(output, transform, shape, conf, iou):
 class YoloDetector:
     """Load a trtexec plan once and reuse its context and device buffers."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, autoinit=True):
         if not path.is_file():
             raise RuntimeError("Missing engine: {}. Build it on the Jetson with trtexec (README.md).".format(path))
         self.labels = labels_for_engine(path)
         import tensorrt as trt
         if trt.__version__.split(".")[0] != "8":
             raise RuntimeError("Expected TensorRT 8.x, found " + trt.__version__)
-        import pycuda.autoinit  # Keep a CUDA context current on the inference thread.
+        if autoinit:  # cam_node owns a context on its inference thread.
+            import pycuda.autoinit
         import pycuda.driver as cuda
 
         self.cuda = cuda
@@ -150,6 +151,14 @@ class YoloDetector:
         self.bindings = [int(buf) for buf in self.buffers]
         names = ", ".join(f"{name} ({i})" for i, name in self.labels.items())
         print(f"TensorRT {trt.__version__} | {path.name} | {inp} -> {out} | {names}", flush=True)
+
+    def close(self):
+        self.context = None
+        for buffer in self.buffers:
+            buffer.free()
+        self.buffers.clear()
+        self.engine = None
+        self.runtime = None
 
     def predict(self, frame, conf, iou):
         blob, transform = preprocess(frame, self.height, self.width, self.dtype)

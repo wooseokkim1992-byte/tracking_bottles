@@ -2,6 +2,7 @@
 import base64
 import json
 import unittest
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -14,7 +15,17 @@ else:
     import cam_node as cam
 
 
+def iter_frames(n):
+    for _ in range(n):
+        yield np.zeros((30, 40, 3), np.uint8)
+
+
 class CameraTests(unittest.TestCase):
+    def setUp(self):
+        cuda = patch.object(cam, "open_cuda")
+        self.cuda = cuda.start()
+        self.addCleanup(cuda.stop)
+
     def test_defaults_and_aliases(self):
         args = cam.parse_args([])
         self.assertEqual(args.engine, cam.vision.DEFAULT_ENGINE)
@@ -73,7 +84,7 @@ class CameraTests(unittest.TestCase):
         node.client.disconnect.assert_called_once()
 
     def test_single_class_and_eof(self):
-        args = cam.parse_args(["--engine", "cup_train.engine", "--need", "1"])
+        args = cam.parse_args(["--engine", "cup_train.engine", "--need", "1", "--video", __file__])
         self.assertEqual(args.watch, ["plastic cup"])
         mqtt = MagicMock()
         mqtt.topic = lambda name, kind: name + "/" + kind
@@ -108,6 +119,121 @@ class CameraTests(unittest.TestCase):
             node.on_message("", b'{"model":"yolo_test.engine","set":{"watch":["cup"]}}')
             node.apply_commands()
             self.assertEqual(node.state["watch"], ["cup"])
+
+    def test_fixed_slots_do_not_overwrite_reader(self):
+        buf = cam.FrameBuffer()
+        image = np.zeros((8, 10, 3), np.uint8)
+        buf.put(1, .1, image)
+        slots = buf.slots
+        first = buf.take()[2]
+        for number in range(2, 30):
+            image.fill(number)
+            buf.put(number, number / 10, image)
+        self.assertIs(buf.slots, slots)
+        self.assertFalse(first.any())
+        number, _, second = buf.take()
+        self.assertEqual(number, 29)
+        self.assertTrue(np.all(second == 29))
+        self.assertFalse(np.shares_memory(first, second))
+        buf.put(30, 3, image)
+        self.assertTrue(np.shares_memory(first, buf.take()[2]))
+        with self.assertRaisesRegex(RuntimeError, "format changed"):
+            buf.put(31, 3.1, image[:2])
+
+    def test_try_lock_local_copy_expiry_and_empty_result(self):
+        node = cam.CameraNode(cam.parse_args([]), MagicMock())
+        cache, shared = node.cache, node.results
+        boxes = [("cup", .9, [0, 0, .5, .5])]
+        shared.write(boxes, 1, 1, 10, 80, node.state)
+        cache.poll(shared, node.box_lock)
+        with node.box_lock:
+            shared.write([("bottle", .8, [0, 0, 1, 1])], 2, 1.1, 10, 80, node.state)
+            self.assertFalse(cache.poll(shared, node.box_lock))
+        self.assertEqual(cache.visible(3, 1.2, 250)[0]["label"], "cup")
+        self.assertEqual(len(cache.visible(4, 1.3, 250)), 0)
+        self.assertTrue(cache.poll(shared, node.box_lock))
+        self.assertEqual(cache.data[0]["label"], "bottle")
+        shared.write([], 5, 1.4, 10, 80, node.state)
+        cache.poll(shared, node.box_lock)
+        self.assertEqual(cache.count, 0)
+
+    def test_live_capture_and_mqtt_continue_during_inference(self):
+        node = self.mqtt_node(["--source", "0", "--need", "1", "--miss", "1"])
+        started, resume = threading.Event(), threading.Event()
+        seen = []
+        engine = MagicMock()
+        engine.labels = cam.vision.LABELS
+
+        def predict(image, *_):
+            self.assertIsNot(threading.current_thread(), threading.main_thread())
+            if not seen:
+                started.set()
+                if not resume.wait(3):
+                    raise RuntimeError("camera waited for inference")
+            seen.append(int(image[0, 0, 0]))
+            return [(2, 2, 10, 10, .91, 1)] if len(seen) == 1 else []
+
+        def stream():
+            image = np.zeros((30, 40, 3), np.uint8)
+            yield image
+            self.assertTrue(started.wait(3))
+            try:
+                for value in range(1, 5):
+                    image.fill(value)
+                    yield image
+                self.assertEqual(node.client.publish.call_count, 5)
+            finally:
+                resume.set()
+
+        engine.predict.side_effect = predict
+        with patch.object(cam.vision, "YoloDetector", return_value=engine), \
+                patch.object(cam.vision, "frames", return_value=stream()):
+            node.serve()
+        self.assertEqual(seen, [0, 4])
+        messages = node.client.publish.call_args_list
+        self.assertTrue(all(c[1]["qos"] == 0 for c in messages if c[0][0] == "cam1/frame"))
+        events = [json.loads(c[0][1]) for c in messages if c[0][0] == "cam1/event"]
+        self.assertEqual([e["kind"] for e in events], ["enter", "leave"])
+        snap = cv2.imdecode(np.frombuffer(base64.b64decode(events[0]["image"]), np.uint8), 1)
+        self.assertFalse(snap.any())
+        self.assertEqual(node.mqtt.connect.call_args[0][2], ["cam1/cmd", "all/cmd"])
+        self.assertEqual(messages[-1][0][0], "cam1/status")
+        self.assertFalse(json.loads(messages[-1][0][1])["online"])
+        engine.close.assert_called_once()
+        self.cuda.return_value.pop.assert_called_once()
+        self.cuda.return_value.detach.assert_called_once()
+
+    def mqtt_node(self, args):
+        mqtt = MagicMock()
+        mqtt.topic = lambda name, kind: name + "/" + kind
+        mqtt.pack, mqtt.unpack = json.dumps, json.loads
+        return cam.CameraNode(cam.parse_args(args), mqtt)
+
+    def test_overlay_limit_preserves_mqtt_count(self):
+        node = self.mqtt_node(["--video", __file__, "--need", "1"])
+        engine = MagicMock()
+        engine.labels = cam.vision.LABELS
+        engine.predict.return_value = [(1, 1, 10, 10, i / 200, 1) for i in range(101)]
+        with patch.object(cam.vision, "YoloDetector", return_value=engine), \
+                patch.object(cam.vision, "frames", return_value=iter_frames(1)), \
+                patch("builtins.print"):
+            node.serve()
+        self.assertEqual(node.cache.count, 100)
+        self.assertAlmostEqual(node.cache.data[0]["score"], .5)
+        events = [json.loads(c[0][1]) for c in node.client.publish.call_args_list
+                  if c[0][0] == "cam1/event"]
+        self.assertEqual(events[0]["count"], 101)
+
+    def test_prediction_failure_wakes_waiting_reader_and_publishes_offline(self):
+        node = self.mqtt_node(["--video", __file__])
+        with patch.object(cam.vision, "YoloDetector") as model, \
+                patch.object(cam.vision, "frames", return_value=iter_frames(1)):
+            model.return_value.predict.side_effect = RuntimeError("failed prediction")
+            with self.assertRaisesRegex(RuntimeError, "failed prediction"):
+                node.serve()
+        self.assertFalse(json.loads(node.client.publish.call_args[0][1])["online"])
+        node.client.loop_stop.assert_called_once()
+        self.cuda.return_value.detach.assert_called_once()
 
     def test_error_sends_offline(self):
         mqtt = MagicMock()
