@@ -195,6 +195,32 @@ class CameraTests(unittest.TestCase):
         self.assertEqual(out.take(), (2, None))
         self.assertIsNone(out.take())
 
+    def test_outbox_drops_oldest_without_waiting(self):
+        out = cam.MqttOutbox()
+        with patch.object(out.condition, "wait_for", side_effect=AssertionError("blocked")):
+            for number in range(out.LIMIT + 2):
+                out.submit(number)
+        out.close()
+        out.submit(99)
+        self.assertEqual(out.dropped, 2)
+        self.assertEqual([out.take()[0] for _ in range(out.LIMIT)], list(range(2, out.LIMIT + 2)))
+        self.assertIsNone(out.take())
+
+    def test_drop_counters_in_log_window_and_preview(self):
+        node = self.mqtt_node(["--source", "0", "--show"])
+        node.frames.dropped = 3
+        node.outbox.dropped = 7
+        drops = "Camera Dropped: 3  MQTT Dropped: 7"
+        with patch.object(cam.vision, "frames", return_value=iter_frames(1)), patch("builtins.print") as log, \
+                patch.object(cv2, "imshow"), patch.object(cv2, "waitKey", return_value=-1), \
+                patch.object(cv2, "putText", wraps=cv2.putText) as draw:
+            node.capture()
+            self.assertIn(drops, log.call_args[0])
+            _, preview = node.outbox.take()
+            node.client = MagicMock()
+            node.publish_frame(*preview)
+            self.assertEqual(sum(call.args[1] == drops for call in draw.call_args_list), 2)
+
     def test_mqtt_connection_failure_skips_camera(self):
         node = self.mqtt_node([])
         node.mqtt.connect.side_effect = SystemExit("broker unavailable")

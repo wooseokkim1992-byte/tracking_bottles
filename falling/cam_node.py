@@ -212,21 +212,25 @@ class Prediction:
 
 
 class MqttOutbox:
-    """Bounded FIFO for events plus one latest preview. No lock during I/O."""
+    """Drop-oldest FIFO for predictions plus one latest preview. No lock during I/O."""
     LIMIT = 4
 
     def __init__(self):
         self.condition = threading.Condition()
         self.predictions = deque()
+        self.dropped = 0
         self.preview = None
         self.closed = False
 
     def submit(self, prediction):
         with self.condition:
-            self.condition.wait_for(lambda: self.closed or len(self.predictions) < self.LIMIT)
-            if not self.closed:
-                self.predictions.append(prediction)
-                self.condition.notify_all()
+            if self.closed:
+                return
+            if len(self.predictions) >= self.LIMIT:
+                self.predictions.popleft()
+                self.dropped += 1
+            self.predictions.append(prediction)
+            self.condition.notify_all()
 
     def offer(self, image, stats, recording):
         # The camera reuses its display array immediately after returning.
@@ -255,7 +259,7 @@ class MqttOutbox:
 
 
 class BoxBuffer:
-    """Fixed display storage. MQTT events and status use all predictions."""
+    """Fixed display storage. MQTT receives uncapped boxes for retained predictions."""
     CAPACITY = 100
 
     def __init__(self, state):
@@ -461,8 +465,7 @@ class CameraNode:
 
     def publish_frame(self, image, stats):
         dashboard = cv2.resize(image, (480, 360), dst=self.dashboard)
-        cv2.putText(dashboard, stats, (6, 350), cv2.FONT_HERSHEY_SIMPLEX,
-                    .45, (255, 255, 255), 1, cv2.LINE_AA)
+        self.draw_stats(dashboard, stats, 330, 20, .45)
         ok, jpeg = cv2.imencode(".jpg", dashboard, [cv2.IMWRITE_JPEG_QUALITY, 60])
         if ok:
             self.client.publish(self.topic("frame"), jpeg.tobytes(), qos=0)
@@ -604,7 +607,7 @@ class CameraNode:
                   f"Mean top confidence on detected frames: {mean}")
 
     def capture(self):
-        # Local recordings are processed losslessly for reproducible MQTT events.
+        # Local recordings wait for inference on every frame.
         source = self.args.source
         recording = self.recording
         samples = deque(maxlen=11)
@@ -625,19 +628,29 @@ class CameraNode:
                 samples.append(captured)
                 fps = (len(samples) - 1) / max(captured - samples[0], 1e-9)
                 stats = f"Frame: {number}  FPS: {fps:.1f}  Infer: {cache.fps:.1f}  Objects: {len(boxes)}"
+                drops = f"Camera Dropped: {self.frames.dropped}  MQTT Dropped: {self.outbox.dropped}"
                 if last_report is None or now - last_report >= 2:
                     age = f"{(now-cache.captured)*1000:.0f}ms" if cache.number else "waiting"
-                    print(stats, f"ID: {cache.number} Age: {age} Dropped: {self.frames.dropped}",
+                    print(stats, f"ID: {cache.number} Age: {age}", drops,
                           [(name, round(float(score), 3)) for name, score, _ in boxes], flush=True)
                     last_report = now
                 if display_image is None:
                     display_image = np.empty_like(frame)
                 np.copyto(display_image, frame)
-                if self.display(display_image, boxes, stats, recording):
+                if self.display(display_image, boxes, (stats, drops), recording):
                     break
             else:
                 return True
         return False
+
+    @staticmethod
+    def draw_stats(image, lines, y, spacing, max_scale):
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        width = max(cv2.getTextSize(line, font, 1, 1)[0][0] for line in lines)
+        scale = min(max_scale, max(.1, (image.shape[1] - 16) / width))
+        for line in lines:
+            cv2.putText(image, line, (8, y), font, scale, (255, 255, 255), 1, cv2.LINE_AA)
+            y += spacing
 
     def display(self, image, boxes, stats, recording):
         h, w = image.shape[:2]
@@ -651,13 +664,10 @@ class CameraNode:
             cv2.rectangle(image, p1, (int(box[2]*w), int(box[3]*h)), color, 2)
             cv2.putText(image, f"{label} {score:.2f}", (p1[0], max(16, p1[1]-5)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
-        font = cv2.FONT_HERSHEY_SIMPLEX
         self.outbox.offer(image, stats, recording)
         if self.args.show:
-            view = cv2.copyMakeBorder(image, 32, 0, 0, 0, cv2.BORDER_CONSTANT, value=(25, 25, 25))
-            width = cv2.getTextSize(stats, font, 1, 1)[0][0]
-            scale = min(0.6, max(0.1, (w - 18) / width))
-            cv2.putText(view, stats, (9, 22), font, scale, (255, 255, 255), 1, cv2.LINE_AA)
+            view = cv2.copyMakeBorder(image, 56, 0, 0, 0, cv2.BORDER_CONSTANT, value=(25, 25, 25))
+            self.draw_stats(view, stats, 21, 24, .6)
             cv2.imshow(self.args.name, view)
             return cv2.waitKey(1) & 255 == ord("q")
         return False
